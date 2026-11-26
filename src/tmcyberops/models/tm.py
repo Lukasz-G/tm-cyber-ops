@@ -7,6 +7,7 @@ Matrices cross to Julia as `.tmx` files and results come back as Arrow or raw Fl
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import tempfile
 import time
@@ -21,7 +22,9 @@ from tmcyberops.paths import JULIA_PROJECT, julia_exe
 TM_SCRIPT = JULIA_PROJECT / "tm.jl"
 
 
-def run_julia(*args: str | Path, threads: str = "auto") -> subprocess.CompletedProcess:
+def run_julia(*args: str | Path, threads: str | None = None) -> subprocess.CompletedProcess:
+    """Run one julia/tm.jl command. Threads: `threads`, else TMCO_JULIA_THREADS, else all cores."""
+    threads = threads or os.environ.get("TMCO_JULIA_THREADS", "auto")
     cmd = [julia_exe(), f"--project={JULIA_PROJECT}", "-t", threads, str(TM_SCRIPT), *map(str, args)]
     t = time.time()
     proc = subprocess.run(

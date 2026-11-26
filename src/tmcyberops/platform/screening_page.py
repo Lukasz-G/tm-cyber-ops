@@ -18,13 +18,22 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from tmcyberops.datasets import codefeatures, datadog
-from tmcyberops.platform.screening import LABELS, MODELS, out_dir
+from tmcyberops.platform.screening import ARMS, LABELS, MODELS, out_dir
 
+SHORT = {"fptm": "FPTM", "xgboost": "XGBoost", "logreg": "LR"}
 SHOWN = ("fptm", "xgboost")  # side by side; logistic regression appears in the verdict row
 MAX_LINE = 150
 WINDOW = 34
-# the replay dashboard's palette (dashboard.py): dark navy theme, the frozen models' blue, muted text
-FROZEN = {"light": "#2a78d6", "dark": "#3987e5"}
+# the replay dashboard's palette (dashboard.py): dark navy theme, one colour per arm, muted text
+ARM_COLORS = {
+    "light": {"frozen": "#2a78d6", "retrain": "#eb6834", "incremental": "#1baf7a"},
+    "dark": {"frozen": "#3987e5", "retrain": "#d95926", "incremental": "#199e70"},
+}
+ARM_TEXT = {
+    "frozen": "trained before {end}, never updated",
+    "retrain": "trained again on the last four quarters when its F1 falls 15 points below its held-out F1",
+    "incremental": "learns each quarter's packages after scoring them",
+}
 MUTED = {"light": "#52514e", "dark": "#9aa7bd"}
 GRID = {"light": "rgba(11,11,11,0.07)", "dark": "rgba(154,167,189,0.13)"}
 TOWARDS_MALICIOUS, TOWARDS_BENIGN = (229, 72, 77), (57, 135, 229)
@@ -63,7 +72,7 @@ def tile(col, title: str, value: str, sub: str = "") -> None:
     )
 
 
-@st.cache_data
+@st.cache_resource  # read-only; shared, not copied, so the attribution files stay memory-mapped
 def load():
     d = out_dir()
     rows = json.loads((d / "packages.json").read_text(encoding="utf-8"))
@@ -71,8 +80,9 @@ def load():
     meta = json.loads((d / "meta.json").read_text(encoding="utf-8"))
     explained = json.loads((d / "explained.json").read_text(encoding="utf-8"))
     feats = json.loads((d / "features.json").read_text(encoding="utf-8"))
-    phi = {m: np.load(d / f"phi-{m}.npy") for m in MODELS}
-    return rows, metrics, meta, explained, feats, phi
+    versions = json.loads((d / "versions.json").read_text(encoding="utf-8"))
+    phi = {(m, a): np.load(d / f"phi-{m}-{a}.npy", mmap_mode="r") for m in MODELS for a in ARMS}
+    return rows, metrics, meta, explained, feats, versions, phi
 
 
 @st.cache_data
@@ -91,9 +101,13 @@ def source(pid: str, row_json: str) -> dict[str, str]:
     return {k: files[k] for k in sorted(files)}
 
 
-def verdict(row: dict, model: str) -> tuple[bool, bool]:
-    called = row[f"{model}_cutoff"]
+def verdict(row: dict, model: str, arm: str) -> tuple[bool, bool]:
+    called = row[f"{model}_{arm}_cutoff"]
     return called, called == bool(row["label"])
+
+
+def version(row: dict, model: str, arm: str) -> dict:
+    return versions[model][arm][row[f"{model}_{arm}_version"]]
 
 
 def word(mal: bool) -> str:
@@ -118,27 +132,29 @@ def code_html(text: str, heat: dict, top: float, lines: range) -> str:
     return '<div class="code">' + "".join(out) + "</div>"
 
 
-rows, metrics, meta, explained, feats, phi = load()
+rows, metrics, meta, explained, feats, versions, phi = load()
 by_id = {r["id"]: r for r in rows}
 row_of = {pid: i for i, pid in enumerate(explained)}
 test = [by_id[p] for p in explained]
 quarters = sorted({r["quarter"] for r in test})
+end = meta["train_end"][:7]
 
 st.title("Package screening")
 st.caption(
     "Malicious PyPI packages from Datadog's dataset and random PyPI packages from the same quarters, "
-    f"matched in size. FPTM, XGBoost and logistic regression are trained on packages published before "
-    f"{meta['train_end'][:7]} and score every later package. Source is read from the archives in memory and "
-    "never run; URLs, IP addresses, e-mail addresses and encoded strings are masked."
+    f"matched in size. FPTM, XGBoost and logistic regression are trained on packages published before {end} "
+    "and score every later package, quarter by quarter, in three arms: frozen, retrain and incremental. "
+    "Source is read from the archives in memory and never run; URLs, IP addresses, e-mail addresses and "
+    "encoded strings are masked."
 )
 n_mal = sum(r["label"] for r in test)
-c = st.columns(4)
-tile(
-    c[0], "Training packages", f"{meta['fit'] + meta['held']:,}", "published before " + meta["train_end"][:7]
-)
+retrains = {m: len(versions[m]["retrain"]) - 1 for m in MODELS}
+c = st.columns(5)
+tile(c[0], "Training packages", f"{meta['fit'] + meta['held']:,}", "published before " + end)
 tile(c[1], "Screened after", f"{len(test):,}", f"{n_mal:,} malicious, {len(test) - n_mal:,} benign")
 tile(c[2], "Quarters", str(len(quarters)), f"{quarters[0]} to {quarters[-1]}")
 tile(c[3], "Features", f"{len(feats):,}", "imports, calls, names, string classes")
+tile(c[4], "Retrains", str(sum(retrains.values())), ", ".join(f"{SHORT[m]} {retrains[m]}" for m in MODELS))
 st.write("")
 
 tab_screen, tab_quarters = st.tabs(["Screen a package", "Detection per quarter"])
@@ -151,39 +167,46 @@ with tab_quarters:
     fig = make_subplots(rows=1, cols=len(MODELS), shared_yaxes=True, horizontal_spacing=0.035,
                         subplot_titles=[LABELS[x] for x in MODELS])  # fmt: skip
     for k, model in enumerate(MODELS, 1):
-        d = m[m["model"] == model]
-        fig.add_trace(
-            go.Scatter(
-                x=d["period"], y=d["f1"], mode="lines+markers", line=dict(color=FROZEN[t], width=2.2),
-                marker=dict(size=6), customdata=np.c_[d["malicious"], d["benign"], d["precision"], d["recall"]],
-                hovertemplate="F1 %{y:.1f} (P %{customdata[2]:.1f}, R %{customdata[3]:.1f}; "
-                "%{customdata[0]} malicious, %{customdata[1]} benign)<extra></extra>",
-            ),
-            row=1, col=k,
-        )  # fmt: skip
-    fig.update_layout(height=300, margin=dict(l=4, r=4, t=28, b=4), hovermode="x unified", showlegend=False,
+        new_version = {v["first_scored"] for v in versions[model]["retrain"][1:]}
+        for arm in ARMS:
+            d = m[(m["model"] == model) & (m["arm"] == arm)]
+            marks = [10 if arm == "retrain" and p in new_version else 6 for p in d["period"]]
+            fig.add_trace(
+                go.Scatter(
+                    x=d["period"], y=d["f1"], mode="lines+markers", name=arm, legendgroup=arm, showlegend=k == 1,
+                    line=dict(color=ARM_COLORS[t][arm], width=2.2),
+                    marker=dict(size=marks, symbol=["diamond" if s > 6 else "circle" for s in marks]),
+                    customdata=np.c_[d["malicious"], d["benign"], d["precision"], d["recall"]],
+                    hovertemplate=f"{arm}: F1 %{{y:.1f}} (P %{{customdata[2]:.1f}}, R %{{customdata[3]:.1f}}; "
+                    "%{customdata[0]} malicious, %{customdata[1]} benign)<extra></extra>",
+                ),
+                row=1, col=k,
+            )  # fmt: skip
+    fig.update_layout(height=330, margin=dict(l=4, r=4, t=28, b=4), hovermode="x unified",
+                      legend=dict(orientation="h", y=-0.32, x=0, font=dict(color=MUTED[t])),
                       paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)")  # fmt: skip
     fig.update_yaxes(gridcolor=GRID[t], zeroline=False, range=[0, 101])
     fig.update_yaxes(title_text="F1 (%)", row=1, col=1)
     fig.update_xaxes(tickangle=-45, tickfont=dict(size=10, color=MUTED[t]))
     st.plotly_chart(fig, config={"displayModeBar": False}, width="stretch", theme="streamlit", key="f1q")
     st.caption(
-        "F1 of the malicious class per quarter of publication, frozen detectors trained before "
-        f"{meta['train_end'][:7]}, at each detector's max-F1 cut-off chosen on 10% of the training packages "
-        "held out. Quarters differ in size (hover for counts); 2023Q3 to 2024Q1 hold few malicious packages."
+        "F1 of the malicious class per quarter of publication, at the max-F1 cut-off of the model version that "
+        "scored the quarter (chosen on 10% of its training packages held out). "
+        + "; ".join(f"{a}: {ARM_TEXT[a].format(end=end)}" for a in ARMS)
+        + ". A diamond marks the first quarter scored by a retrained version. Every quarter is scored before its "
+        "labels are learned. Quarters differ in size (hover for counts); 2023Q3 to 2024Q1 hold few malicious packages."
     )
-    st.dataframe(
-        m.pivot_table(index="period", columns="model", values="f1")[list(MODELS)]
-        .rename(columns=LABELS)
-        .round(1),
-        width="stretch",
-    )
+    table = m.pivot_table(index="period", columns=["model", "arm"], values="f1")
+    table = table[[(mo, a) for mo in MODELS for a in ARMS]].round(1)
+    table.columns = [f"{SHORT[mo]} {a}" for mo, a in table.columns]
+    st.dataframe(table, width="stretch", height=35 * (len(table) + 1) + 3)
 
 with tab_screen:
     want = st.query_params.get("package")
-    left, mid, right = st.columns([1, 1, 2])
+    left, arm_col, mid, right = st.columns([1, 1, 1, 2])
     default_q = by_id[want]["quarter"] if want in by_id else quarters[-1]
     q = left.selectbox("Quarter", quarters, index=quarters.index(default_q))
+    arm = arm_col.selectbox("Arm", ARMS, help="; ".join(f"{a}: {ARM_TEXT[a].format(end=end)}" for a in ARMS))
     kind = mid.selectbox(
         "Show", ["all", "malicious", "benign", "the models disagree", "missed or false alarm"]
     )
@@ -193,15 +216,15 @@ with tab_screen:
     elif kind == "benign":
         pool = [r for r in pool if not r["label"]]
     elif kind == "the models disagree":
-        pool = [r for r in pool if len({r[f"{m}_cutoff"] for m in MODELS}) > 1]
+        pool = [r for r in pool if len({r[f"{m}_{arm}_cutoff"] for m in MODELS}) > 1]
     elif kind == "missed or false alarm":
-        pool = [r for r in pool if any(not verdict(r, m)[1] for m in SHOWN)]
+        pool = [r for r in pool if any(not verdict(r, m, arm)[1] for m in SHOWN)]
     if not pool:
         st.info("No package of this kind in this quarter.")
         st.stop()
 
     def label(r: dict) -> str:
-        calls = " ".join(f"{LABELS[m].split()[0]} {'✓' if verdict(r, m)[1] else '✗'}" for m in SHOWN)
+        calls = " ".join(f"{SHORT[m]} {'✓' if verdict(r, m, arm)[1] else '✗'}" for m in SHOWN)
         return f"{r['name']} {r['version']}  ·  {'malicious' if r['label'] else 'benign'}  ·  {calls}"
 
     ids = [r["id"] for r in pool]
@@ -220,16 +243,19 @@ with tab_screen:
     )
     vc = st.columns(len(MODELS))
     for col, model in zip(vc, MODELS, strict=True):
-        called, right_call = verdict(row, model)
+        called, right_call = verdict(row, model, arm)
+        v = version(row, model, arm)
+        learned = f"v{v['version']}, learned {v['learned']}" if arm != "frozen" else f"learned {v['learned']}"
         col.markdown(
-            f'<div class="verdict">{LABELS[model]}: {word(called)} {"✓" if right_call else "✗"}<br>'
-            f"<small>margin {row[f'{model}_margin']:.3g}, cut-off {meta['cutoff'][model]:.3g}</small></div>",
+            f'<div class="verdict">{LABELS[model]} ({arm}): {word(called)} {"✓" if right_call else "✗"}<br>'
+            f"<small>margin {row[f'{model}_{arm}_margin']:.3g}, cut-off {v['cutoff']:.3g}; "
+            f"{html.escape(learned)}</small></div>",
             unsafe_allow_html=True,
         )
 
     heats = {}
     for model in SHOWN:
-        heat, absent = codefeatures.line_heat(phi[model][i], occ["occ"], len(names))
+        heat, absent = codefeatures.line_heat(phi[model, arm][i], occ["occ"], len(names))
         heats[model] = (heat, absent)
     weight = [sum(abs(v) for m in SHOWN for v in heats[m][0][fi].values()) for fi in range(len(names))]
     order = sorted(range(len(names)), key=lambda fi: -weight[fi])
@@ -253,9 +279,11 @@ with tab_screen:
     for col, model in zip(cols, SHOWN, strict=True):
         heat, absent = heats[model]
         top = max((abs(v) for f in heat for v in f.values()), default=0.0)
-        col.markdown(f"**{LABELS[model]}**: {word(verdict(row, model)[0])}", unsafe_allow_html=True)
+        col.markdown(
+            f"**{LABELS[model]}** ({arm}): {word(verdict(row, model, arm)[0])}", unsafe_allow_html=True
+        )
         col.markdown(code_html(text, heat[fi], top, lines), unsafe_allow_html=True)
-        present = sorted(((feats[int(c)], float(phi[model][i][int(c)]), v) for c, v in occ["occ"].items()),
+        present = sorted(((feats[int(c)], float(phi[model, arm][i][int(c)]), v) for c, v in occ["occ"].items()),
                          key=lambda t: -abs(t[1]))[:8]  # fmt: skip
         table = pd.DataFrame(
             [
@@ -274,5 +302,6 @@ with tab_screen:
         "Red lines push towards malicious, blue towards benign; the stronger the colour, the larger the push "
         "(scaled per model). A line's value is the sum of the attributions of the features on it: each feature's "
         "attribution (FPTM exact Shapley values in closed form; XGBoost interventional TreeSHAP; 100 training "
-        "packages as background) is split equally over its occurrences, so every use of a feature counts the same."
+        "packages of the model version as background) is split equally over its occurrences, so every use of a "
+        "feature counts the same. Each package is explained by the version of the chosen arm that scored it."
     )

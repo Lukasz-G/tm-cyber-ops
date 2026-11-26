@@ -15,8 +15,8 @@ for a human approval in n8n; language models write a short summary of each month
 A second page screens Python packages (Datadog's malicious PyPI packages against random PyPI packages)
 and draws each detector's attributions over the code.
 
-**Status:** work in progress. The APIGraph replay runs end to end; package screening has a first version
-with frozen detectors. Four further datasets are planned.
+**Status:** work in progress. The APIGraph replay runs end to end; package screening runs the same three
+learning arms quarter by quarter. Four further datasets are planned.
 The methods and their evidence are in tm-cyber-lab; every result here is a scoped demonstration
 (dataset, period, size).
 
@@ -44,28 +44,41 @@ The GIF shows aiopbotocore 0.1.0 (named like aiobotocore), whose install hook do
 it, then py-chromedriver-autoinstaller 1.0.0, a benign package that also calls PowerShell: that line is
 red, the rest of the package is not, and all three detectors call it benign.
 
-F1 of the malicious class per quarter of publication, at each detector's max-F1 cut-off chosen on 10% of
-the training packages held out (frozen detectors, no retraining yet):
+Each detector runs in the platform's three arms, with quarters in place of months. The frozen model is
+never updated. The retrain arm trains a new model from scratch on the last four quarters when F1 falls 15
+points below the current model's held-out F1, at most once every two quarters, approved at once (the build
+has no reviewer). The incremental arm learns each quarter's packages. Every quarter is scored, and
+explained, by the model version current at its start; its labels are learned only afterwards. The 1,000
+features are chosen once, on the packages before July 2023, and are the same for every arm and version.
 
-| period | malicious / benign | FPTM | XGBoost | logistic regression |
-|---|---|---|---|---|
-| held-out training packages (2022Q4-2023Q2) | 139 / 273 | 97.8 | 98.2 | 96.7 |
-| 2023Q3 | 8 / 16 | 85.7 | 85.7 | 85.7 |
-| 2023Q4 | 6 / 12 | 0.0 | 0.0 | 0.0 |
-| 2024Q1 | 25 / 51 | 81.0 | 77.3 | 83.7 |
-| 2024Q2 | 72 / 145 | 88.4 | 84.4 | 91.7 |
-| 2024Q3 | 108 / 215 | 77.8 | 69.7 | 85.4 |
-| 2024Q4 | 317 / 605 | 95.6 | 92.1 | 95.7 |
-| 2025Q1 | 66 / 134 | 48.3 | 77.5 | 57.4 |
-| 2025Q2 | 128 / 240 | 75.8 | 68.1 | 87.7 |
-| 2025Q3 | 48 / 100 | 84.3 | 76.4 | 90.9 |
-| 2025Q4 | 72 / 139 | 73.7 | 67.8 | 73.5 |
-| 2026Q1 | 117 / 217 | 40.8 | 45.8 | 47.8 |
-| 2026Q2 | 97 / 179 | 52.2 | 33.1 | 52.6 |
+F1 of the malicious class per quarter of publication, at the max-F1 cut-off of the model version that
+scored the quarter, chosen on 10% of that version's training packages held out (the incremental arm
+chooses it again on the original held-out packages):
 
-The frozen detectors decay as new campaigns appear; logistic regression has the highest F1 in 8 of 12 quarters. Most
-packages were found by one rule set (GuardDog), so these numbers describe this set, not PyPI malware in
-general (see the card's known biases).
+| period | malicious / benign | FPTM frozen | FPTM retrain | FPTM incremental | XGBoost frozen | XGBoost retrain | XGBoost incremental | LR frozen | LR retrain | LR incremental |
+|---|---|---|---|---|---|---|---|---|---|---|
+| held-out training packages (2022Q4-2023Q2) | 139 / 273 | 97.8 | | | 98.2 | | | 96.7 | | |
+| 2023Q3 | 8 / 16 | 85.7 | 85.7 | 85.7 | 85.7 | 85.7 | 85.7 | 85.7 | 85.7 | 85.7 |
+| 2023Q4 | 6 / 12 | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 |
+| 2024Q1 | 25 / 51 | 81.0 | 83.7 | 82.6 | 77.3 | 83.7 | 77.3 | 83.7 | 83.7 | 83.7 |
+| 2024Q2 | 72 / 145 | 88.4 | 90.9 | 90.1 | 84.4 | 87.0 | 83.2 | 91.7 | 88.4 | 93.3 |
+| 2024Q3 | 108 / 215 | 77.8 | 83.0 | 83.8 | 69.7 | 71.8 | 81.4 | 85.4 | 86.5 | 90.9 |
+| 2024Q4 | 317 / 605 | 95.6 | 96.5 | 96.9 | 92.1 | 93.7 | 96.4 | 95.7 | 79.3 | 96.6 |
+| 2025Q1 | 66 / 134 | 48.3 | 58.1 | 65.3 | 77.5 | 76.9 | 76.8 | 57.4 | 77.1 | 75.4 |
+| 2025Q2 | 128 / 240 | 75.8 | 86.8 | 87.6 | 68.1 | 79.2 | 85.2 | 87.7 | 87.4 | 78.3 |
+| 2025Q3 | 48 / 100 | 84.3 | 76.9 | 89.9 | 76.4 | 75.8 | 84.3 | 90.9 | 88.4 | 92.1 |
+| 2025Q4 | 72 / 139 | 73.7 | 74.8 | 80.0 | 67.8 | 69.1 | 76.0 | 73.5 | 71.9 | 85.0 |
+| 2026Q1 | 117 / 217 | 40.8 | 50.3 | 62.9 | 45.8 | 46.1 | 69.1 | 47.8 | 74.5 | 67.0 |
+| 2026Q2 | 97 / 179 | 52.2 | 65.8 | 77.8 | 33.1 | 51.9 | 54.0 | 52.6 | 72.7 | 84.9 |
+
+The frozen detectors decay as new campaigns appear. The incremental arm has a higher F1 than its frozen
+model in 10 (FPTM), 7 (XGBoost) and 8 (LR) of the 12 quarters, and a lower one in 0, 2 and 1. Retraining
+helps less: higher in 9, 8 and 4 quarters, lower in 1, 2 and 5. After the first retrain, a retrained model
+learns only the last four quarters, 571 to 1,496 packages against 3,710 for the frozen model. The first retrain of every detector
+was set off by 2023Q4, whose 6 malicious packages none of them found. FPTM has a higher F1 than XGBoost in 8
+of the 12 quarters in each arm. Logistic regression in the incremental arm has the highest F1, or shares it,
+in 8 of the 12 quarters; in 2 of them all nine models tie. Most packages were found by one rule set
+(GuardDog), so these numbers describe this set, not PyPI malware in general (see the card's known biases).
 
 ## What one month does
 
@@ -126,7 +139,7 @@ Package screening (set `GITHUB_TOKEN` for a fast download of Datadog's samples):
 uv run python -m tmcyberops.datasets.datadog download   # malicious PyPI packages, pinned commit
 uv run python -m tmcyberops.datasets.datadog benign     # matched random PyPI packages
 uv run python -m tmcyberops.datasets.datadog prepare    # token features
-uv run python -m tmcyberops.platform.screening build    # train, score per quarter, attributions
+uv run python -m tmcyberops.platform.screening build    # three arms per quarter, attributions (4 cores)
 uv run streamlit run src/tmcyberops/platform/screening_page.py --server.port 8502
 ```
 
@@ -171,8 +184,8 @@ is never redistributed here. Each has a card in `datasets/<name>/DATASET_CARD.md
 
 ## Roadmap
 
-1. More datasets on the platform: BODMAS, then AnoShift; the learning arms (retrain, incremental) for
-   package screening, and npm packages next to PyPI.
+1. More datasets on the platform: BODMAS, then AnoShift; package screening in the Dagster replay with
+   n8n approval, and npm packages next to PyPI.
 2. Agents with tools: alert triage, and a review of each retraining proposal before the approval form.
 3. A comparison of language models (Claude, Kimi, Qwen) on the same month summaries.
 4. The Tsetlin machine served to agents as an MCP tool.

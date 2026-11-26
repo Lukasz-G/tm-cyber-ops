@@ -1,30 +1,49 @@
 """Package screening on Datadog's malicious PyPI packages and a matched benign set.
 
-    uv run python -m tmcyberops.platform.screening build
+    uv run python -m tmcyberops.platform.screening build [--cores 4]
 
 The three detectors of the platform, with the platform's settings, are trained on the packages
-published before 2023-07 and score every later package. Each is judged per quarter at two rules: its
-own default (margin > 0) and the max-F1 cut-off chosen on 10% of the training packages held out
-(stratified). Every package after the training period is explained: FPTM in closed form, XGBoost by
-interventional TreeSHAP, logistic regression exactly, all against the same 100 training packages
-(stratified). The page (screening_page.py) draws those attributions over the code.
+published before 2023-07 and score every later package, quarter by quarter, in three arms that follow
+the platform's rules (ops/platform.yaml) with quarters in place of months:
 
-Output in work/platform/datadog/: packages.json (one row per package, with each model's margin and
-verdicts), metrics.json (per quarter, model and rule), phi-<model>.npy (one row per explained
-package, in the order of explained.json), meta.json (split, cut-offs, background, threshold rules).
+- frozen: the model trained before 2023-07, never updated;
+- retrain: when F1 at the current version's cut-off falls `f1_drop_points` below its held-out F1, a
+  new model is trained from scratch on the last `window_months` / 3 quarters (plus the packages before
+  2023-07 while fewer quarters exist), 10% held out (stratified) for its cut-off. It is approved at
+  once: a batch build has no reviewer. Proposals are at least `repropose_months` / 3 quarters apart;
+- incremental: after each quarter the current model learns that quarter's packages (FPTM more
+  epochs, XGBoost more trees, logistic regression refitted around its weights); its cut-off is chosen
+  again on the held-out training packages.
+
+A quarter's labels are used only after the quarter is scored. Each detector is judged per quarter at
+two rules: its own default (margin > 0) and the max-F1 cut-off of the version that scored the
+quarter. Every package after the training period is explained by that version (FPTM exact Shapley
+values in closed form, XGBoost interventional TreeSHAP, logistic regression exactly) against that
+version's 100 background packages (stratified; the incremental arm keeps the frozen background). The
+page (screening_page.py) draws those attributions over the code.
+
+Output in work/platform/datadog/: packages.json (one row per package; per model and arm its margin,
+verdicts and version), metrics.json (per period, model, arm and rule), versions.json (each model
+version: what it learned, cut-off, held-out F1), checks.json (the retrain arm's F1 check after each
+quarter), phi-<model>-<arm>.npy (one row per explained package, in the order of explained.json),
+meta.json (split, background, threshold rules, settings).
 """
 
 from __future__ import annotations
 
+import argparse
 import json
+import os
 import sys
 import time
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 
 from tmcyberops.datasets import codefeatures
-from tmcyberops.models.base import max_f1_cutoff, precision_recall_f1
+from tmcyberops.models.base import f1, max_f1_cutoff, precision_recall_f1
 from tmcyberops.models.logreg import LogRegDetector
 from tmcyberops.models.tm import TsetlinDetector
 from tmcyberops.models.xgb import XGBoostDetector
@@ -32,13 +51,27 @@ from tmcyberops.platform import config
 
 TRAIN_END = "2023-07-01"
 MODELS = ("fptm", "xgboost", "logreg")
+ARMS = ("frozen", "retrain", "incremental")
 LABELS = {"fptm": "FPTM", "xgboost": "XGBoost", "logreg": "Logistic regression"}
+POOL = f"packages before {TRAIN_END[:7]}"
+HELD = "held-out (training period)"
 
 
 def out_dir() -> Path:
     p = config.home() / "datadog"
     p.mkdir(parents=True, exist_ok=True)
     return p
+
+
+def below_normal_priority() -> None:
+    """Run this process, and every process it starts (Julia, TreeSHAP workers), below normal priority."""
+    if sys.platform == "win32":
+        import ctypes
+
+        k = ctypes.windll.kernel32
+        k.SetPriorityClass(k.GetCurrentProcess(), 0x00004000)  # BELOW_NORMAL_PRIORITY_CLASS
+    else:
+        os.nice(10)
 
 
 def _stratified(idx: np.ndarray, y: np.ndarray, share: float | int, rng: np.random.Generator) -> np.ndarray:
@@ -52,17 +85,179 @@ def _stratified(idx: np.ndarray, y: np.ndarray, share: float | int, rng: np.rand
     return np.sort(np.concatenate(pick))
 
 
-def detector(model: str, cfg: dict):
+def detector(model: str, cfg: dict, workdir: Path, cores: int):
     if model == "fptm":
-        return TsetlinDetector(seed=cfg["fptm_seed"], workdir=out_dir() / "fptm")
+        return TsetlinDetector(seed=cfg["fptm_seed"], workdir=workdir)
     if model == "xgboost":
-        return XGBoostDetector(shap_jobs=cfg["xgboost_shap_jobs"])
+        return XGBoostDetector(n_jobs=cores, shap_jobs=cores)
     return LogRegDetector()
 
 
-def build(seed: int = 0) -> None:
+@dataclass
+class Settings:
+    f1_drop: float  # retrain alert: F1 this many points below the version's held-out F1
+    window: int  # quarters a retrained model learns
+    gap: int  # quarters between two retrain proposals at least
+    fptm_epochs: int
+    xgboost_trees: int
+
+    @classmethod
+    def from_config(cls, cfg: dict) -> Settings:
+        r, inc = cfg["retrain"], cfg["incremental"]
+        return cls(cfg["alerts"]["f1_drop_points"], r["window_months"] // 3, r["repropose_months"] // 3,
+                   inc["fptm_epochs"], inc["xgboost_trees"])  # fmt: skip
+
+
+@dataclass
+class Version:
+    number: int
+    det: object | None
+    cutoff: float
+    heldout_f1: float
+    background: np.ndarray
+    learned: str
+    n_fit: int
+    n_malicious: int
+    learned_to: int  # index of the newest quarter whose labels it learned; -1: the training period only
+
+    def record(self, quarters: list[str], ids: list[str]) -> dict:
+        return dict(version=self.number, learned=self.learned, packages=self.n_fit, malicious=self.n_malicious,
+                    cutoff=self.cutoff, heldout_f1=self.heldout_f1,
+                    learned_to=quarters[self.learned_to] if self.learned_to >= 0 else None,
+                    first_scored=quarters[self.learned_to + 1] if self.learned_to + 1 < len(quarters) else None,
+                    background=[ids[i] for i in self.background])  # fmt: skip
+
+
+def _learn_more(det, X: np.ndarray, y: np.ndarray, k: int, s: Settings, workdir: Path):
+    if isinstance(det, TsetlinDetector):
+        return det.update(X, y, epochs=s.fptm_epochs, workdir=workdir, rng_offset=100 * (k + 1))
+    if isinstance(det, XGBoostDetector):
+        return det.update(X, y, trees=s.xgboost_trees)
+    return det.update(X, y)
+
+
+def run_arms(
+    X: np.ndarray,
+    y: np.ndarray,
+    quarter: np.ndarray,
+    fit: np.ndarray,
+    held: np.ndarray,
+    background: np.ndarray,
+    make: Callable[[Path], object],
+    s: Settings,
+    root: Path,
+    seed: int = 0,
+    log: Callable[[str], None] = lambda m: None,
+) -> dict:
+    """The three arms of one detector over the test quarters.
+
+    `quarter` holds each row's test quarter, "" for rows of the training period; `fit` and `held` are
+    training-period rows; `make(workdir)` returns an untrained detector. Each quarter is first scored
+    and explained by every arm's current version; only then do the learning arms see its labels.
+    Returns per arm the per-row margin, cut-off and version (NaN / -1 where an arm did not score), the
+    attributions of the test rows in row order, the versions, and the retrain arm's checks.
+    """
+    n = len(y)
+    quarters = sorted(set(quarter) - {""})
+    test = np.flatnonzero(quarter != "")
+    pos = np.full(n, -1)
+    pos[test] = np.arange(len(test))
+    pool = np.sort(np.concatenate([fit, held]))
+    in_q = {q: np.flatnonzero(quarter == q) for q in quarters}
+
+    t = time.time()
+    det = make(root / "frozen-v0").fit(X[fit], y[fit])
+    frozen_margin = det.margin(X)
+    cut = max_f1_cutoff(y[held], frozen_margin[held])
+    base = Version(0, det, cut, f1(y[held], frozen_margin[held] >= cut), background, POOL, len(fit),
+                   int(y[fit].sum()), -1)  # fmt: skip
+    frozen_phi = det.attribute(X[test], X[background])
+    log(f"frozen: cut-off {cut:.4g}, held-out F1 {base.heldout_f1:.1f}, {time.time() - t:.0f} s")
+
+    out = {arm: dict(margin=np.full(n, np.nan), cutoff=np.full(n, np.nan), version=np.full(n, -1, np.int32),
+                     phi=np.zeros_like(frozen_phi)) for arm in ARMS}  # fmt: skip
+    out["frozen"].update(
+        margin=frozen_margin, cutoff=np.full(n, cut), version=np.zeros(n, np.int32), phi=frozen_phi
+    )
+    versions = {arm: [base] for arm in ARMS}
+    current = {"retrain": base, "incremental": base}
+    checks, last_proposal = [], None
+
+    for k, q in enumerate(quarters):
+        idx = in_q[q]
+        t = time.time()
+        for arm, v in current.items():
+            if v is base:
+                m, p = frozen_margin[idx], frozen_phi[pos[idx]]
+            else:
+                m, p = v.det.margin(X[idx]), v.det.attribute(X[idx], X[v.background])
+            o = out[arm]
+            o["margin"][idx], o["cutoff"][idx], o["version"][idx], o["phi"][pos[idx]] = (
+                m,
+                v.cutoff,
+                v.number,
+                p,
+            )
+        if k == len(quarters) - 1:
+            log(f"{q}: scored ({len(idx)} packages, {time.time() - t:.0f} s)")
+            break  # no later quarter to score
+
+        # the labels of q arrive
+        v = current["retrain"]
+        score = f1(y[idx], out["retrain"]["margin"][idx] >= v.cutoff)
+        line = v.heldout_f1 - s.f1_drop
+        alert = score < line
+        action = "none"
+        if alert and last_proposal is not None and k - last_proposal < s.gap:
+            action = "alert; proposed recently"
+        elif alert:
+            window = quarters[max(0, k + 1 - s.window) : k + 1]
+            rows = np.concatenate([in_q[w] for w in window])
+            learned = f"{window[0]}..{window[-1]}" if len(window) > 1 else window[0]
+            if k + 1 < s.window:
+                rows, learned = np.concatenate([pool, rows]), f"{POOL} + {learned}"
+            rng = np.random.default_rng(1000 * seed + k + 1)
+            h = _stratified(rows, y, 0.1, rng)
+            fr = np.setdiff1d(rows, h)
+            bg = _stratified(fr, y, len(background), rng)
+            number = len(versions["retrain"])
+            det = make(root / f"retrain-v{number}").fit(X[fr], y[fr])
+            mh = det.margin(X[h])
+            c = max_f1_cutoff(y[h], mh)
+            new = Version(number, det, c, f1(y[h], mh >= c), bg, learned, len(fr), int(y[fr].sum()), k)
+            if v is not base:
+                v.det = None  # superseded: free the model
+            versions["retrain"].append(new)
+            current["retrain"], last_proposal = new, k
+            action = f"retrained: v{number} on {learned}"
+        checks.append(
+            dict(quarter=q, version=v.number, f1=score, line=line, alert=bool(alert), action=action)
+        )
+
+        v = current["incremental"]
+        number = len(versions["incremental"])
+        det = _learn_more(v.det, X[idx], y[idx], k, s, root / f"incremental-v{number}")
+        mh = det.margin(X[held])
+        c = max_f1_cutoff(y[held], mh)
+        learned = f"{POOL}, then {quarters[0]}..{q}" if k else f"{POOL}, then {q}"
+        new = Version(number, det, c, f1(y[held], mh >= c), background, learned, v.n_fit + len(idx),
+                      v.n_malicious + int(y[idx].sum()), k)  # fmt: skip
+        if v is not base:
+            v.det = None
+        versions["incremental"].append(new)
+        current["incremental"] = new
+        log(f"{q}: scored ({len(idx)} packages), retrain check F1 {score:.1f} vs {line:.1f}: {action}; "
+            f"incremental v{number}, {time.time() - t:.0f} s")  # fmt: skip
+    return dict(arms=out, versions=versions, checks=checks, quarters=quarters)
+
+
+def build(seed: int = 0, cores: int = 4) -> None:
+    below_normal_priority()
+    os.environ["TMCO_JULIA_THREADS"] = str(cores)
     cfg = config.load()
+    s = Settings.from_config(cfg)
     X, rows, feats = codefeatures.load()
+    ids = [r["id"] for r in rows]
     y = np.array([r["label"] for r in rows], np.int8)
     rng = np.random.default_rng(seed)
     train = np.flatnonzero([r["date"] < TRAIN_END for r in rows])
@@ -70,26 +265,44 @@ def build(seed: int = 0) -> None:
     held = _stratified(train, y, 0.1, rng)
     fit = np.setdiff1d(train, held)
     background = _stratified(fit, y, 100, rng)
-    print(f"train {len(fit)} (+{len(held)} held out), test {len(test)}, features {len(feats)}", flush=True)
+    quarter = np.array([r["quarter"] if r["date"] >= TRAIN_END else "" for r in rows])
+    print(f"train {len(fit)} (+{len(held)} held out), test {len(test)}, features {len(feats)}, "
+          f"{cores} cores", flush=True)  # fmt: skip
 
-    meta = dict(train_end=TRAIN_END, fit=len(fit), held=len(held), test=len(test), seed=seed,
-                background=[rows[i]["id"] for i in background], cutoff={}, rule={}, seconds={})  # fmt: skip
-    phi_rows = test
+    d = out_dir()
+    before = d / "packages.json"
+    old = {r["id"]: r for r in json.loads(before.read_text(encoding="utf-8"))} if before.exists() else {}
+    meta = dict(train_end=TRAIN_END, fit=len(fit), held=len(held), test=len(test), seed=seed, cores=cores,
+                background=[ids[i] for i in background], settings=s.__dict__, cutoff={}, rule={}, seconds={},
+                frozen_vs_previous_build={})  # fmt: skip
+    versions, checks, metrics = {}, {}, []
     for model in MODELS:
         t0 = time.time()
-        det = detector(model, cfg).fit(X[fit], y[fit])
-        margin = det.margin(X)
-        cut = max_f1_cutoff(y[held], margin[held])
-        for i, r in enumerate(rows):
-            r[f"{model}_margin"] = float(margin[i])
-            r[f"{model}_default"] = bool(margin[i] > 0)
-            r[f"{model}_cutoff"] = bool(margin[i] >= cut)
-        phi = det.attribute(X[phi_rows], X[background])
-        np.save(out_dir() / f"phi-{model}.npy", phi.astype(np.float32))
-        meta["cutoff"][model] = float(cut)
-        meta["rule"][model] = det.threshold_rule
+        res = run_arms(X, y, quarter, fit, held, background, lambda w, m=model: detector(m, cfg, w, cores), s,
+                       d / "models" / model, seed, log=lambda msg, m=model: print(f"  {m} {msg}", flush=True))  # fmt: skip
+        for arm in ARMS:
+            o = res["arms"][arm]
+            for i in np.flatnonzero(~np.isnan(o["margin"])):
+                m, r = float(o["margin"][i]), rows[i]
+                r[f"{model}_{arm}_margin"] = m
+                r[f"{model}_{arm}_default"] = m > 0
+                r[f"{model}_{arm}_cutoff"] = m >= float(o["cutoff"][i])
+                r[f"{model}_{arm}_version"] = int(o["version"][i])
+            np.save(d / f"phi-{model}-{arm}.npy", o["phi"].astype(np.float32))
+        versions[model] = {
+            arm: [v.record(res["quarters"], ids) for v in vs] for arm, vs in res["versions"].items()
+        }
+        checks[model] = res["checks"]
+        base = res["versions"]["frozen"][0]
+        meta["cutoff"][model], meta["rule"][model] = base.cutoff, base.det.threshold_rule
+        if old and f"{model}_margin" in next(iter(old.values())):
+            diff = max(abs(r[f"{model}_frozen_margin"] - old[r["id"]][f"{model}_margin"]) for r in rows)
+            meta["frozen_vs_previous_build"][model] = diff
+            print(
+                f"  {model}: frozen margins differ from the previous build by at most {diff:.3g}", flush=True
+            )
         meta["seconds"][model] = round(time.time() - t0, 1)
-        print(f"  {model}: cut-off {cut:.4f}, {meta['seconds'][model]} s", flush=True)
+        print(f"  {model}: {meta['seconds'][model]} s", flush=True)
 
     for i in held:
         rows[i]["split"] = "held-out"
@@ -97,33 +310,48 @@ def build(seed: int = 0) -> None:
         rows[i]["split"] = "fit"
     for i in test:
         rows[i]["split"] = "test"
-    metrics = []
-    groups = {"held-out (training period)": held}
-    for q in sorted({rows[i]["quarter"] for i in test}):
-        groups[q] = np.array([i for i in test if rows[i]["quarter"] == q])
+    groups = {HELD: held}
+    for q in sorted(set(quarter) - {""}):
+        groups[q] = np.flatnonzero(quarter == q)
     for name, idx in groups.items():
         for model in MODELS:
-            for rule in ("default", "cutoff"):
-                pred = np.array([rows[i][f"{model}_{rule}"] for i in idx], bool)
-                p, r_, f = precision_recall_f1(y[idx].astype(bool), pred)
-                metrics.append(dict(period=name, model=model, rule=rule, precision=p, recall=r_, f1=f,
-                                    malicious=int(y[idx].sum()), benign=int(len(idx) - y[idx].sum())))  # fmt: skip
-    d = out_dir()
+            for arm in ("frozen",) if name == HELD else ARMS:  # the learning arms start after training
+                for rule in ("default", "cutoff"):
+                    pred = np.array([rows[i][f"{model}_{arm}_{rule}"] for i in idx], bool)
+                    p, r_, f = precision_recall_f1(y[idx].astype(bool), pred)
+                    metrics.append(dict(period=name, model=model, arm=arm, rule=rule, precision=p, recall=r_, f1=f,
+                                        malicious=int(y[idx].sum()), benign=int(len(idx) - y[idx].sum())))  # fmt: skip
+    for old_phi in d.glob("phi-*.npy"):
+        if old_phi.stem.count("-") == 1:  # phi-<model>.npy of the frozen-only build
+            old_phi.unlink()
     (d / "packages.json").write_text(json.dumps(rows, indent=0), encoding="utf-8")
     (d / "metrics.json").write_text(json.dumps(metrics, indent=0), encoding="utf-8")
-    (d / "explained.json").write_text(json.dumps([rows[i]["id"] for i in phi_rows]), encoding="utf-8")
+    (d / "versions.json").write_text(json.dumps(versions, indent=1), encoding="utf-8")
+    (d / "checks.json").write_text(json.dumps(checks, indent=1), encoding="utf-8")
+    (d / "explained.json").write_text(json.dumps([ids[i] for i in test]), encoding="utf-8")
     (d / "features.json").write_text(json.dumps(feats), encoding="utf-8")
     (d / "meta.json").write_text(json.dumps(meta, indent=1), encoding="utf-8")
-    for m in metrics:
-        if m["rule"] == "cutoff":
-            print(
-                f"  {m['period']:28s} {m['model']:8s} F1 {m['f1']:5.1f}  ({m['malicious']} mal, {m['benign']} ben)"
-            )
+    print(f"{'period':28s} " + " ".join(f"{m[:4]}/{a[:4]:4s}" for m in MODELS for a in ARMS))
+    for name in groups:
+        cells = []
+        for m in MODELS:
+            for a in ARMS:
+                f = [
+                    x["f1"]
+                    for x in metrics
+                    if (x["period"], x["model"], x["arm"], x["rule"]) == (name, m, a, "cutoff")
+                ]
+                cells.append(f"{f[0]:9.1f}" if f else " " * 9)
+        print(f"{name:28s} " + " ".join(cells))
     print("done:", d)
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["build"]:
-        build()
-    else:
-        print(__doc__)
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("command", choices=["build"])
+    ap.add_argument(
+        "--cores", type=int, default=4, help="Julia threads, XGBoost threads and TreeSHAP processes"
+    )
+    ap.add_argument("--seed", type=int, default=0)
+    a = ap.parse_args()
+    build(seed=a.seed, cores=a.cores)
