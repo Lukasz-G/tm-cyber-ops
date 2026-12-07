@@ -12,11 +12,11 @@ machine, XGBoost and logistic regression) score each month, are evaluated when t
 arrive, and learn in three ways side by side. A dashboard shows the replay as it runs; retraining waits
 for a human approval in n8n; language models write a short summary of each month.
 
-A second page screens Python packages (Datadog's malicious PyPI packages against random PyPI packages)
-and draws each detector's attributions over the code.
+Python packages (Datadog's malicious PyPI packages against random PyPI packages) are replayed on the
+same platform quarter by quarter, and a second page draws each detector's attributions over the code.
 
-**Status:** work in progress. The APIGraph replay runs end to end; package screening runs the same three
-learning arms quarter by quarter. Four further datasets are planned.
+**Status:** work in progress. The APIGraph and Datadog replays run end to end on one platform, each
+with its own replay clock, state and approvals. Four further datasets are planned.
 The methods and their evidence are in tm-cyber-lab; every result here is a scoped demonstration
 (dataset, period, size).
 
@@ -80,6 +80,13 @@ of the 12 quarters in each arm. Logistic regression in the incremental arm has t
 in 8 of the 12 quarters; in 2 of them all nine models tie. Most packages were found by one rule set
 (GuardDog), so these numbers describe this set, not PyPI malware in general (see the card's known biases).
 
+The same quarters also run on the platform as a Dagster replay, every retrain approved after its 5-minute
+timeout. Its frozen F1 equals the table's in all 36 quarter-model cells, and so does the incremental F1 of
+XGBoost and logistic regression. Retraining and FPTM's incremental arm differ, because the two runs draw
+each retrain's held-out packages and FPTM's training order with different seeds. Retraining differs by up
+to 27.1 F1 points (logistic regression, 2026Q1: 74.5 in the table, 47.4 on the platform): a retrained
+model's cut-off depends on its 10% held-out packages.
+
 ## What one month does
 
 ```mermaid
@@ -129,23 +136,24 @@ Requires [uv](https://docs.astral.sh/uv/), Julia 1.11, and Docker for n8n (optio
 ```
 uv sync
 julia --project=julia -e "using Pkg; Pkg.instantiate()"
-uv run tmco-up            # Dagster, the dashboard and n8n; continues a stopped replay
-uv run tmco-up --reset    # starts a new replay
+uv run tmco-up                    # Dagster, both pages and n8n; continues the stopped replays
+uv run tmco-up --reset datadog    # starts that dataset's replay anew
 ```
 
-Package screening (set `GITHUB_TOKEN` for a fast download of Datadog's samples):
+The APIGraph replay clock starts switched on; switch on `datadog_replay_clock` in Dagster (Automation)
+for the packages. Package data (set `GITHUB_TOKEN` for a fast download of Datadog's samples):
 
 ```
 uv run python -m tmcyberops.datasets.datadog download   # malicious PyPI packages, pinned commit
 uv run python -m tmcyberops.datasets.datadog benign     # matched random PyPI packages
 uv run python -m tmcyberops.datasets.datadog prepare    # token features
-uv run python -m tmcyberops.platform.screening build    # three arms per quarter, attributions (4 cores)
-uv run streamlit run src/tmcyberops/platform/screening_page.py --server.port 8502
+uv run python -m tmcyberops.platform.screening build    # optional: the same arms as one batch (4 cores)
 ```
 
 | service | address |
 |---|---|
-| dashboard | http://localhost:8501 |
+| dashboard (picker: APIGraph, Datadog) | http://localhost:8501 |
+| package screening | http://localhost:8502 |
 | Dagster | http://localhost:3000 |
 | n8n | http://localhost:5678 |
 
@@ -184,8 +192,7 @@ is never redistributed here. Each has a card in `datasets/<name>/DATASET_CARD.md
 
 ## Roadmap
 
-1. More datasets on the platform: BODMAS, then AnoShift; package screening in the Dagster replay with
-   n8n approval, and npm packages next to PyPI.
+1. More datasets on the platform: BODMAS, then AnoShift; npm packages next to PyPI.
 2. Agents with tools: alert triage, and a review of each retraining proposal before the approval form.
 3. A comparison of language models (Claude, Kimi, Qwen) on the same month summaries.
 4. The Tsetlin machine served to agents as an MCP tool.

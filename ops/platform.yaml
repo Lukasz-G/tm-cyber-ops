@@ -1,54 +1,57 @@
 # Platform configuration: the replay, the models and their learning arms, drift, alerts and services.
-# Read by tmcyberops.platform (Dagster definitions, the dashboard and the `tmco-up` launcher).
+# Read by tmcyberops.platform (Dagster definitions, the dashboards and the `tmco-up` launcher).
+# The top level holds what every dataset shares; `datasets:` holds each dataset's overrides.
 
 replay:
-  first_month: "2013-01"
+  first_month: "2013-01"      # first and last period: months ("2013-01") or quarters (`first: 2023Q3`)
   last_month: "2018-12"
-  interval_seconds: 30        # replay clock: the next month starts at most this often (one month at a time)
+  interval_seconds: 30        # replay clock: the next period starts at most this often (one at a time)
 
-models: [fptm, xgboost, logreg]   # TM and XGBoost compete on every month; logistic regression is the linear arm
+models: [fptm, xgboost, logreg]   # TM and XGBoost compete on every period; logistic regression is the linear arm
 fptm_seed: 1
-xgboost_shap_jobs: 12             # processes for TreeSHAP; results do not depend on it
+cores: 4                          # Julia threads, XGBoost threads and TreeSHAP processes; results do not depend on it
 
 arms: [frozen, retrain, incremental]
-# frozen:      the 2012 model, never updated
+# frozen:      the model trained on the training pool, never updated
 # retrain:     when its drift or F1 alert fires, a candidate is trained from scratch on the last
-#              `window_months` labelled months (plus the 2012 pool while fewer exist); it replaces the
-#              model once approved in n8n, or by itself after `approval_timeout_minutes`
-# incremental: after every month, the model learns that month's labelled rows on top of what it knows
+#              `window_periods` labelled periods (plus the training pool while fewer exist); it replaces
+#              the model once approved in n8n, or by itself after `approval_timeout_minutes`. The replay
+#              clock does not start the next period while a candidate waits.
+# incremental: after every period, the model learns that period's labelled rows on top of what it knows
 retrain:
-  window_months: 12
+  window_periods: 12
   approval_timeout_minutes: 5
-  repropose_months: 6             # after a rejection, propose again at the earliest this many months later
+  repropose_periods: 6            # a new proposal comes at the earliest this many periods after the last one
 incremental:
-  fptm_epochs: 5                  # more passes from the saved automata, on the month's rows only
-  xgboost_trees: 100              # more boosting rounds on the month's rows
-  # logistic regression: refit on the month's rows with the L2 penalty centred on the previous weights
+  fptm_epochs: 5                  # more passes from the saved automata, on the period's rows only
+  xgboost_trees: 100              # more boosting rounds on the period's rows
+  # logistic regression: refit on the period's rows with the L2 penalty centred on the previous weights
 
 sample:
-  holdout_share: 0.10             # of each class of the 2012 pool: cut-off choice and drift reference
-  explain_rows: 500               # explained rows per month and in the reference, at the pool's class mix
+  holdout_share: 0.10             # of each class of the training pool: cut-off choice and drift reference
+  explain_rows: 500               # explained rows per period and in the reference, at the pool's class mix ("all": every row)
   explain_malware: 50
   background_rows: 100            # interventional attributions are taken against this background
   background_malware: 10
-  reference_floor_draws: 1200
+  reference_floor_draws: 1200     # 0: no noise floor (distance shown, no drift alert)
 
 drift:
   top_k: 100
   quantile: 0.95                  # reference floor: 95th percentile of held-out-vs-reference distances
 
 alerts:
-  reference_drift_months: 2       # alert when the distance from the reference exceeds its floor this many months running
+  reference_drift_periods: 2      # alert when the distance from the reference exceeds its floor this many periods running (0: off)
   f1_drop_points: 15              # alert when F1 at the held-out cut-off falls this far below its held-out value
 
 services:
   dagster_port: 3000
   dashboard_port: 8501
+  screening_port: 8502
   n8n_webhook: "http://localhost:5678/webhook/tmco-alert"
   n8n_channel: form               # alerts and approvals on n8n's own form page
 
 llm:
-  # Month summaries by language models through LiteLLM (provider-agnostic); keys go in tm-cyber-ops/.env,
+  # Period summaries by language models through LiteLLM (provider-agnostic); keys go in tm-cyber-ops/.env,
   # which git ignores. Empty list: template summaries only.
   summarise_with: [Claude Sonnet]  # names from `models`; e.g. [claude-opus, claude-sonnet, kimi, qwen]
   max_lines: 4
@@ -60,3 +63,38 @@ llm:
     claude-sonnet: {litellm: anthropic/claude-sonnet-5-5, key_env: ANTHROPIC_API_KEY}
     kimi: {litellm: moonshot/MODEL-NAME, key_env: MOONSHOT_API_KEY}       # model name comes with the access data
     qwen: {litellm: dashscope/MODEL-NAME, key_env: DASHSCOPE_API_KEY}     # model name comes with the access data
+
+datasets:
+  apigraph:
+    text:
+      label: "APIGraph · Android apps"
+      subject: "Android malware detection"
+      items: apps
+      period: month
+      pool: "2012 pool"
+      pool_short: "2012"
+      caption: >-
+        Android apps from 2013 to 2018, one month at a time. Three detectors, each in three versions:
+        frozen as trained on 2012, retrained when you approve, and one that learns every month.
+
+  datadog:
+    replay: {first: 2023Q3, last: 2026Q2}
+    train_end: "2023-07-01"       # the training pool: packages published before this date
+    retrain: {window_periods: 4, repropose_periods: 2}
+    sample:
+      explain_rows: all           # every package of a quarter, for the code view
+      background_malware: 34      # the pool's class mix (1,391 of 4,122)
+      reference_floor_draws: 0    # quarters hold 18-922 packages: no size-matched floor, no drift alert
+    alerts: {reference_drift_periods: 0}
+    save_attributions: true       # per-package attributions for the code view (port 8502)
+    text:
+      label: "Datadog · PyPI packages"
+      subject: "malicious PyPI package screening"
+      items: packages
+      period: quarter
+      pool: "packages before 2023-07"
+      pool_short: "before 2023-07"
+      caption: >-
+        Malicious PyPI packages from Datadog's dataset and random PyPI packages of the same quarters,
+        2023Q3 to 2026Q2, one quarter at a time. Three detectors, each in three versions: frozen as trained
+        on packages before July 2023, retrained when you approve, and one that learns every quarter.

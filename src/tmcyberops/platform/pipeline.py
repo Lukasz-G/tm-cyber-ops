@@ -1,11 +1,11 @@
-"""The replay's steps, independent of Dagster: set-up on the 2012 pool, then per month score, detect,
-drift, alert, learn and summarise. Every step reads its inputs from disk and writes its results to the
+"""The replay's steps, independent of Dagster: set-up on the training pool, then per period (a month or a
+quarter) score, detect, drift, alert, learn and summarise. Every step reads its inputs from disk and writes its results to the
 state database, so each can run in its own process.
 
-Labels of a month are taken as known at the end of that month: detection, drift, alerts and learning
-use them, scoring does not.
+Labels of a period are taken as known at its end: detection, drift, alerts and learning use them, scoring
+does not. Every step runs for the dataset in use (config.use); its rows come from platform/data.py.
 
-Each (model, arm) has numbered model versions. Version 0 is the 2012 model, shared by every arm. A
+Each (model, arm) has numbered model versions. Version 0 is the pool's model, shared by every arm. A
 version directory holds the model, the background its attributions are taken against and its drift
 reference (`reference.npz`: importance and top-k set of the reference rows, and the reference floor).
 """
@@ -13,6 +13,7 @@ reference (`reference.npz`: importance and top-k set of the reference rows, and 
 from __future__ import annotations
 
 import json
+import os
 import pickle
 import shutil
 import urllib.request
@@ -20,9 +21,6 @@ from pathlib import Path
 
 import numpy as np
 
-from tmcyberops import tmx
-from tmcyberops.datasets import apigraph
-from tmcyberops.datasets.drebin_labels import label as feature_label
 from tmcyberops.drift import importance, jaccard, pick, ranks, topk
 from tmcyberops.models import (
     LogRegDetector,
@@ -31,7 +29,7 @@ from tmcyberops.models import (
     max_f1_cutoff,
     precision_recall_f1,
 )
-from tmcyberops.platform import config, llm, state
+from tmcyberops.platform import config, data, llm, state
 from tmcyberops.platform.config import ARM_LABELS, MODEL_LABELS
 
 N_FEATURES_SHOWN = 10  # top features stored per month
@@ -47,21 +45,31 @@ def model_dir(model: str, arm: str, version: int) -> Path:
 
 
 def month_dir(month: str) -> Path:
-    p = config.home() / "months" / month
+    """The arrays of one period (a month or a quarter)."""
+    p = config.home() / "periods" / month
     p.mkdir(parents=True, exist_ok=True)
     return p
 
 
 def month_index(month: str) -> int:
-    y, m = map(int, month.split("-"))
-    return 12 * y + m - 1
+    return config.period_index(month)
+
+
+def text(cfg: dict, key: str) -> str:
+    """Dataset wording from platform.yaml `text` (period word, pool name)."""
+    return cfg["text"][key]
+
+
+def limit_cores(cfg: dict) -> None:
+    """Julia threads for the Tsetlin machine; XGBoost takes `cores` from its parameters."""
+    os.environ["TMCO_JULIA_THREADS"] = str(cfg["cores"])
 
 
 def make_detector(model: str, cfg: dict, d: Path):
     if model == "fptm":
         return TsetlinDetector(seed=cfg["fptm_seed"], workdir=d)
     if model == "xgboost":
-        return XGBoostDetector(shap_jobs=cfg["xgboost_shap_jobs"])
+        return XGBoostDetector(n_jobs=cfg["cores"], shap_jobs=cfg["cores"])
     if model == "logreg":
         return LogRegDetector()
     raise ValueError(f"unknown model {model!r}")
@@ -83,6 +91,7 @@ def load_detector(model: str, cfg: dict, d: Path):
 
         det.clf = xgb.XGBClassifier()
         det.clf.load_model(d / "model.json")
+        det.clf.set_params(n_jobs=cfg["cores"])  # a saved model keeps the thread count it was trained with
     elif model == "logreg":
         det.clf = pickle.loads((d / "model.pkl").read_bytes())  # written by save_detector above
     return det
@@ -107,8 +116,7 @@ def next_version(model: str, arm: str) -> int:
 
 
 def labels(month: str) -> np.ndarray:
-    meta = tmx.read_arrow(apigraph.tmx_dir() / f"{month}.meta.arrow")
-    return meta.column("label").to_numpy(zero_copy_only=False).astype(bool)
+    return np.asarray(data.get().period(month)[1], bool)
 
 
 def who(model: str, arm: str, version: int | None = None) -> str:
@@ -146,8 +154,11 @@ def heldout_stats(det, X: np.ndarray, y: np.ndarray) -> dict:
 
 def build_reference(cfg: dict, det, X_ref, X_other, y_other, bg, seed: int) -> dict:
     """Importance and top-k set of the reference rows, and the reference floor: the distance of
-    `reference_floor_draws` stratified draws of other held-out rows from that set."""
+    `reference_floor_draws` stratified draws of other held-out rows from that set (none when 0)."""
     s, k = cfg["sample"], cfg["drift"]["top_k"]
+    if not s["reference_floor_draws"] or not len(X_other):
+        imp = importance(det.attribute(X_ref, bg))
+        return dict(imp=imp, top=topk(imp, k), floor=np.array([]))
     n, n_mal = s["explain_rows"], s["explain_malware"]
     phi = det.attribute(np.vstack([X_ref, X_other]), bg)
     imp = importance(phi[: len(X_ref)])
@@ -176,7 +187,7 @@ def register(
         trained_on=trained_on,
         rows=rows,
         **stats,
-        reference_floor_p95=float(np.quantile(floor, cfg["drift"]["quantile"])),
+        reference_floor_p95=float(np.quantile(floor, cfg["drift"]["quantile"])) if len(floor) else None,
         status=kw.get("status", "active"),
         proposed_month=kw.get("proposed_month"),
         decided_by=kw.get("decided_by"),
@@ -187,20 +198,30 @@ def register(
     return row
 
 
-# ---------------------------------------------------------------- set-up on the 2012 pool
+# ---------------------------------------------------------------- set-up on the training pool
+
+
+def reference_rows(cfg: dict, rng: np.random.Generator, hold: np.ndarray, y: np.ndarray) -> np.ndarray:
+    """The held-out rows whose attributions form the drift reference: all of them when the dataset
+    explains every row (`explain_rows: all`), else a stratified draw."""
+    s = cfg["sample"]
+    if s["explain_rows"] == "all":
+        return hold
+    return pick(rng, hold, y, s["explain_rows"] - s["explain_malware"], s["explain_malware"])
 
 
 def bootstrap(cfg: dict) -> list[dict]:
-    """Train every model on the 2012 pool, choose its held-out cut-off and build its drift reference."""
+    """Train every model on the pool, choose its held-out cut-off and build its drift reference."""
+    limit_cores(cfg)
     s = cfg["sample"]
-    X, y = apigraph.load_train()
+    X, y = data.get().pool()
     rng = np.random.default_rng(0)
     hold = stratified_holdout(rng, y, s["holdout_share"])
     fit = np.setdiff1d(np.arange(len(y)), hold)
     bg = pick(rng, fit, y, s["background_rows"] - s["background_malware"], s["background_malware"])
-    ref = pick(rng, hold, y, s["explain_rows"] - s["explain_malware"], s["explain_malware"])
+    ref = reference_rows(cfg, rng, hold, y)
     other = np.setdiff1d(hold, ref)
-    # held-out 2012 rows, kept for the incremental arm's cut-off and reference
+    # held-out pool rows, kept for the incremental arm's cut-off and reference
     np.savez(config.home() / "base_holdout.npz", X=X[hold], y=y[hold], ref=np.searchsorted(hold, ref))
     rows = []
     for model in cfg["models"]:
@@ -214,7 +235,15 @@ def bootstrap(cfg: dict) -> list[dict]:
         for arm in cfg["arms"]:
             rows.append(
                 register(
-                    cfg, model, arm, 0, "2012 pool", len(fit), stats, ref_data["floor"], decided_by="set-up"
+                    cfg,
+                    model,
+                    arm,
+                    0,
+                    text(cfg, "pool"),
+                    len(fit),
+                    stats,
+                    ref_data["floor"],
+                    decided_by="set-up",
                 )
             )
     return rows
@@ -288,7 +317,7 @@ def record_decision(model: str, arm: str, version: int, decision: str, decided_b
 
 def step_scores(cfg: dict, month: str) -> dict:
     out = {"decisions applied": len(resolve_pending(cfg, month))}
-    X = apigraph.load(month)[0]
+    X = data.get().period(month)[0]
     md = month_dir(month)
     for model, arm in config.pairs(cfg):
         rec = current(model, arm)
@@ -331,28 +360,41 @@ def step_detection(cfg: dict, month: str) -> dict:
 
 def step_drift(cfg: dict, month: str) -> dict:
     s, k = cfg["sample"], cfg["drift"]["top_k"]
-    X, y = apigraph.load(month)
-    rng = np.random.default_rng(int(month.replace("-", "")))
-    rows_idx = pick(rng, np.arange(len(y)), y, s["explain_rows"] - s["explain_malware"], s["explain_malware"])
-    names = apigraph.features()
-    md, pmd = month_dir(month), config.home() / "months" / config.previous_month(month)
+    X, y = data.get().period(month)
+    rng = np.random.default_rng(int(month.replace("-", "").replace("Q", "")))
+    if s["explain_rows"] == "all":
+        rows_idx = np.arange(len(y))
+    else:
+        rows_idx = pick(
+            rng, np.arange(len(y)), y, s["explain_rows"] - s["explain_malware"], s["explain_malware"]
+        )
+    names = data.get().features()
+    md, pmd = month_dir(month), config.home() / "periods" / config.previous_period(month)
+    if cfg.get("save_attributions"):  # the code view reads every row's attributions, by row id
+        (md / "ids.json").write_text(json.dumps(data.get().ids(month)), encoding="utf-8")
     drift_rows, feat_rows, out = [], [], {}
     for model, arm in config.pairs(cfg):
         rec = current(model, arm)
         det = load_detector(model, cfg, rec["dir"])
-        imp = importance(det.attribute(X[rows_idx], np.load(rec["dir"] / "background.npy")))
+        phi = det.attribute(X[rows_idx], np.load(rec["dir"] / "background.npy"))
+        if cfg.get("save_attributions"):
+            np.save(md / f"{model}-{arm}.phi.npy", phi.astype(np.float32))
+        imp = importance(phi)
         np.save(md / f"{model}-{arm}.importance.npy", imp)
         top = topk(imp, k)
         ref = np.load(rec["dir"] / "reference.npz")
         d_ref = jaccard(top, ref["top"])
-        p95 = float(rec["reference_floor_p95"])
+        p95 = rec["reference_floor_p95"]
+        p95 = None if p95 is None or np.isnan(p95) else float(p95)  # no floor: distance only, no alarm
+        above = None if p95 is None else bool(d_ref > p95)
         base = dict(month=month, model=model, arm=arm, version=int(rec["version"]), k=k)
-        drift_rows.append(base | dict(versus="reference", distance=d_ref, floor_p95=p95, above=d_ref > p95))
+        drift_rows.append(base | dict(versus="reference", distance=d_ref, floor_p95=p95, above=above))
         out[f"{model}/{arm} distance from reference"] = round(d_ref, 3)
         prev = pmd / f"{model}-{arm}.importance.npy"
         if prev.exists():
             d_prev = jaccard(top, topk(np.load(prev), k))
             drift_rows.append(
+                # "previous month": the key the finished replays use; it holds the previous period
                 base | dict(versus="previous month", distance=d_prev, floor_p95=None, above=None)
             )
         r_now, r_ref = ranks(imp), ranks(ref["imp"])
@@ -390,15 +432,16 @@ def step_alert(cfg: dict, month: str) -> dict:
     for model, arm in config.pairs(cfg):
         rec = current(model, arm)
         name = who(model, arm, int(rec["version"]))
-        # a retrained version starts a new reference, so its months count from its promotion; the
-        # incremental arm changes version every month but keeps the 2012 reference rows and floor
+        # a retrained version starts a new reference, so its periods count from its promotion; the
+        # incremental arm changes version every period but keeps the pool's reference rows and floor
         min_version = int(rec["version"]) if arm == "retrain" else 0
+        n_drift = a["reference_drift_periods"]  # 0: the dataset has no floor, no drift alert
         d = state.query(
             "select month, above, distance, floor_p95 from drift where model = ? and arm = ? and version >= ? "
             "and versus = 'reference' and month <= ? order by month desc limit ?",
-            [model, arm, min_version, month, a["reference_drift_months"]],
+            [model, arm, min_version, month, max(1, n_drift)],
         )
-        drift_firing = len(d) == a["reference_drift_months"] and bool(d["above"].all())
+        drift_firing = bool(n_drift) and len(d) == n_drift and bool(d["above"].fillna(False).all())
         m = state.query(
             "select f1 from metrics where month = ? and model = ? and arm = ? and rule = 'held-out'",
             [month, model, arm],
@@ -409,7 +452,7 @@ def step_alert(cfg: dict, month: str) -> dict:
             (
                 "drift",
                 drift_firing,
-                f"{name}: attribution set {a['reference_drift_months']} months above its reference floor "
+                f"{name}: attribution set {n_drift} {text(cfg, 'period')}s above its reference floor "
                 f"(distance {d['distance'].iloc[0]:.3f} > {d['floor_p95'].iloc[0]:.3f})"
                 if len(d)
                 else "",
@@ -440,7 +483,7 @@ def step_learn(cfg: dict, month: str) -> dict:
     """Update the learning arms with the labels of `month`. The frozen arm never changes."""
     out = {}
     if "incremental" in cfg["arms"]:
-        X, y = apigraph.load(month)
+        X, y = data.get().period(month)
         for model in cfg["models"]:
             out[f"{model}/incremental"] = learn_incremental(cfg, model, month, X, y)
     if "retrain" in cfg["arms"]:
@@ -450,8 +493,8 @@ def step_learn(cfg: dict, month: str) -> dict:
 
 
 def learn_incremental(cfg: dict, model: str, month: str, X: np.ndarray, y: np.ndarray) -> str:
-    """The current model learns the month's rows. Its cut-off is chosen again on the held-out 2012 rows
-    and its reference rows (500 held-out 2012 rows) are explained again; the floor stays the 2012 one."""
+    """The current model learns the period's rows. Its cut-off is chosen again on the held-out pool rows
+    and its reference rows (held-out pool rows) are explained again; the floor stays the pool model's."""
     inc = cfg["incremental"]
     rec = current(model, "incremental")
     det = load_detector(model, cfg, rec["dir"])
@@ -476,7 +519,7 @@ def learn_incremental(cfg: dict, model: str, month: str, X: np.ndarray, y: np.nd
         model,
         "incremental",
         v,
-        f"2012 pool, then each month up to {month}",
+        f"{text(cfg, 'pool')}, then each {text(cfg, 'period')} up to {month}",
         len(y),
         heldout_stats(new, H["X"], H["y"]),
         floor,
@@ -497,22 +540,25 @@ def learn_retrain(cfg: dict, model: str, month: str) -> str:
     ):
         return "no alert"
     proposed = rows["proposed_month"].dropna()
-    if len(proposed) and month_index(month) - month_index(max(proposed)) < rc["repropose_months"]:
+    if (
+        len(proposed)
+        and month_index(month) - month_index(max(proposed, key=month_index)) < rc["repropose_periods"]
+    ):
         return "proposed recently"
 
-    window = [m for m in config.months(cfg) if m <= month][-rc["window_months"] :]
-    parts = [apigraph.load(m) for m in window]
+    window = [m for m in config.periods(cfg) if month_index(m) <= month_index(month)][-rc["window_periods"] :]
+    parts = [data.get().period(m) for m in window]
     trained_on = f"{window[0]}..{window[-1]}"
-    if len(window) < rc["window_months"]:
-        parts.insert(0, apigraph.load_train())
-        trained_on = f"2012 pool + {trained_on}"
+    if len(window) < rc["window_periods"]:
+        parts.insert(0, data.get().pool())
+        trained_on = f"{text(cfg, 'pool')} + {trained_on}"
     X = np.vstack([p[0] for p in parts])
     y = np.concatenate([p[1] for p in parts])
     rng = np.random.default_rng(month_index(month))
     hold = stratified_holdout(rng, y, s["holdout_share"])
     fit = np.setdiff1d(np.arange(len(y)), hold)
     bg = pick(rng, fit, y, s["background_rows"] - s["background_malware"], s["background_malware"])
-    ref = pick(rng, hold, y, s["explain_rows"] - s["explain_malware"], s["explain_malware"])
+    ref = reference_rows(cfg, rng, hold, y)
     other = np.setdiff1d(hold, ref)
 
     v = next_version(model, "retrain")
@@ -554,7 +600,7 @@ def step_summary(cfg: dict, month: str) -> dict:
             model=model,
             arm=arm,
             author="template",
-            text=template_summary(month, model, arm),
+            text=template_summary(cfg, month, model, arm),
             ts=state.now(),
         )
         for model, arm in config.pairs(cfg)
@@ -568,7 +614,7 @@ def step_summary(cfg: dict, month: str) -> dict:
     return {"summaries": len(rows)}
 
 
-def template_summary(month: str, model: str, arm: str) -> str:
+def template_summary(cfg: dict, month: str, model: str, arm: str) -> str:
     m = state.query("select * from metrics where month = ? and model = ? and arm = ?", [month, model, arm])
     d = state.query("select * from drift where month = ? and model = ? and arm = ?", [month, model, arm])
     f = state.query(
@@ -591,18 +637,24 @@ def template_summary(month: str, model: str, arm: str) -> str:
     ref = d[d["versus"] == "reference"]
     if len(ref):
         r = ref.iloc[0]
-        side = "above" if r["above"] else "within"
-        parts.append(
-            f"Top-{int(r['k'])} attribution set vs the model's reference rows: distance {r['distance']:.3f}, "
-            f"{side} its floor ({r['floor_p95']:.3f})."
-        )
+        if r["floor_p95"] is None or np.isnan(r["floor_p95"]):
+            parts.append(
+                f"Top-{int(r['k'])} attribution set vs the model's reference rows: distance {r['distance']:.3f} "
+                "(no noise floor for this dataset)."
+            )
+        else:
+            side = "above" if r["above"] else "within"
+            parts.append(
+                f"Top-{int(r['k'])} attribution set vs the model's reference rows: distance {r['distance']:.3f}, "
+                f"{side} its floor ({r['floor_p95']:.3f})."
+            )
     prev = d[d["versus"] == "previous month"]
     if len(prev):
-        parts.append(f"Distance from the previous month: {prev.iloc[0]['distance']:.3f}.")
+        parts.append(f"Distance from the previous {text(cfg, 'period')}: {prev.iloc[0]['distance']:.3f}.")
 
     def words(feature: str) -> str:
-        category, text = feature_label(feature)
-        return f"{text} ({category.lower()})"
+        category, words_ = data.get().label(feature)
+        return f"{words_} ({category.lower()})"
 
     top = [words(x) for x in f[f["kind"] == "top"]["feature"].tolist()[:3]]
     if top:
@@ -627,7 +679,9 @@ def event_row(month: str, model: str, arm: str, kind: str, message: str) -> dict
 def send(cfg: dict, ev: dict, **extra) -> dict:
     """POST the event to the n8n webhook; n8n may answer with the link of its approval form."""
     svc = cfg["services"]
-    payload = {k: ev[k] for k in ("month", "model", "arm", "kind", "message")} | extra
+    payload = (
+        {k: ev[k] for k in ("month", "model", "arm", "kind", "message")} | extra | {"dataset": cfg["dataset"]}
+    )
     payload |= dict(
         replay=state.replay_id(),
         dashboard=f"http://localhost:{svc['dashboard_port']}",

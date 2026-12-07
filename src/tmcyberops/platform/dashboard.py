@@ -1,12 +1,13 @@
-"""Streamlit dashboard of the replay.
+"""Streamlit dashboard of the replays, one dataset at a time (the picker at the top).
 
 Overview: status, a decision if one is waiting, the whole replay as a heatmap, detection, learning
-gain and drift per model (one line per learning arm), and the events on a timeline. Month report: the
-month in brief (by language models when configured) and what the model looks at. Started by
+gain and drift per model (one line per learning arm), and the events on a timeline. Period report: the
+month or quarter in brief (by language models when configured) and what the model looks at. Started by
 `tmco-up`; refreshes itself.
 
-Playback, for recordings: http://localhost:8501/?playback=2 shows the finished months again from the
-first one, one more every 2 seconds. Nothing is recomputed; the stored results are revealed in order.
+Playback, for recordings: http://localhost:8501/?playback=2 shows the finished periods again from the
+first one, one more every 2 seconds; `&dataset=datadog` picks the dataset. Nothing is recomputed; the
+stored results are revealed in order.
 """
 
 from __future__ import annotations
@@ -14,7 +15,6 @@ from __future__ import annotations
 import html
 import re
 import time
-from datetime import datetime
 
 import numpy as np
 import pandas as pd
@@ -22,27 +22,45 @@ import plotly.graph_objects as go
 import streamlit as st
 from plotly.subplots import make_subplots
 
-from tmcyberops.datasets.drebin_labels import label as feature_label
-from tmcyberops.platform import config, state
+from tmcyberops.platform import config, data, state
 from tmcyberops.platform.config import MODEL_LABELS
 
-CFG = config.load()
-MONTHS = config.months(CFG)
-MODELS = CFG["models"]
-ARMS = CFG["arms"]
-DATASETS = {
-    "apigraph": "APIGraph · Android apps",
+PLANNED = {
     "bodmas": "BODMAS · Windows programs",
     "anoshift": "AnoShift · network traffic",
     "phreshphish": "PhreshPhish · web pages",
     "beth": "BETH · host events",
 }
-ARM_TEXT = {
-    "frozen": "Frozen (2012)",
-    "retrain": "Retrained on approval",
-    "incremental": "Learns every month",
-}
-ARM_SHORT = {"frozen": "frozen", "retrain": "retrained", "incremental": "learning every month"}
+DATASETS = {name: config.load(name)["text"]["label"] for name in config.datasets()} | PLANNED
+
+
+def use_dataset(name: str) -> None:
+    """Point every helper below at one dataset: its config, periods and wording."""
+    global CFG, MONTHS, MODELS, ARMS, TEXT, ARM_TEXT, ARM_SHORT, QUARTERS
+    config.select(name)
+    CFG = config.load(name)
+    MONTHS = config.periods(CFG)
+    MODELS, ARMS, TEXT = CFG["models"], CFG["arms"], CFG["text"]
+    QUARTERS = config.is_quarter(MONTHS[0])
+    p = TEXT["period"]
+    ARM_TEXT = {
+        "frozen": f"Frozen ({TEXT['pool_short']})",
+        "retrain": "Retrained on approval",
+        "incremental": f"Learns every {p}",
+    }
+    ARM_SHORT = {"frozen": "frozen", "retrain": "retrained", "incremental": f"learning every {p}"}
+
+
+def feature_label(feature: str) -> tuple[str, str]:
+    return data.get(CFG["dataset"]).label(feature)
+
+
+def has_floor(drift: pd.DataFrame) -> bool:
+    """The dataset's drift has a noise floor (APIGraph); without one (Datadog) the distance has no alarm."""
+    return bool(len(drift)) and bool(drift["floor_p95"].notna().any())
+
+
+use_dataset(config.datasets()[0])
 ARM_BUTTON = {"frozen": "Frozen", "retrain": "Retrained", "incremental": "Learning"}
 # Categorical slots 1-3 of the validated reference palette; an arm keeps its colour everywhere.
 ARM_COLORS = {
@@ -89,11 +107,15 @@ def theme() -> str:
 
 
 def month_name(m: str, short: bool = False) -> str:
-    return datetime.strptime(m, "%Y-%m").strftime("%b %Y" if short else "%B %Y")
+    """A period in words: "May 2013" or "Q3 2023"."""
+    return config.period_name(m, short)
 
 
 def ts(m) -> pd.Series | pd.Timestamp:
-    return pd.to_datetime(m + "-01") if isinstance(m, pd.Series) else pd.Timestamp(m + "-01")
+    """The first day of a period (or of each period in a Series), for the time axes."""
+    if isinstance(m, pd.Series):
+        return pd.to_datetime(m.map(config.period_start))
+    return pd.Timestamp(config.period_start(m))
 
 
 def name(model: str) -> str:
@@ -106,9 +128,9 @@ def and_list(items: list[str]) -> str:
 
 
 def period_text(trained_on: str) -> str:
-    """'2012 pool + 2013-01..2013-02' -> '2012 + Jan 2013 to Feb 2013'."""
-    out = trained_on.replace("2012 pool", "2012")
-    for a, b in re.findall(r"(\d{4}-\d{2})\.\.(\d{4}-\d{2})", out):
+    """'2012 pool + 2013-01..2013-02' -> '2012 + Jan 2013 to Feb 2013'; quarters as 'Q3 2023'."""
+    out = trained_on.replace(TEXT["pool"], TEXT["pool_short"])
+    for a, b in re.findall(r"(\d{4}(?:-\d{2}|Q\d))\.\.(\d{4}(?:-\d{2}|Q\d))", out):
         out = out.replace(f"{a}..{b}", f"{month_name(a, True)} to {month_name(b, True)}")
     return out
 
@@ -159,6 +181,16 @@ def axis_end(last: str) -> int:
 
 def x_axis(fig: go.Figure, last: str) -> None:
     end = axis_end(last)
+    if QUARTERS:  # one tick per quarter, named as such
+        shown = MONTHS[: end + 1]
+        fig.update_xaxes(
+            range=[ts(MONTHS[0]) - pd.Timedelta(days=20), ts(MONTHS[end]) + pd.Timedelta(days=20)],
+            tickvals=[ts(p) for p in shown],
+            ticktext=[month_name(p, True) for p in shown],
+            tickangle=-45,
+            showgrid=False,
+        )
+        return
     short = end < 24
     fig.update_xaxes(
         range=[ts(MONTHS[0]), ts(MONTHS[end])],
@@ -307,7 +339,8 @@ def heatmap(metrics: pd.DataFrame, t: str) -> go.Figure:
             zmax=100,
             xgap=1,
             ygap=3,
-            hovertemplate="%{y}<br>%{x|%b %Y}: F1 %{z:.1f}<extra></extra>",
+            customdata=[[month_name(m, True) for m in MONTHS]] * len(rows),
+            hovertemplate="%{y}<br>%{customdata}: F1 %{z:.1f}<extra></extra>",
             colorbar=dict(title=dict(text="F1", side="top"), thickness=10, len=0.9, outlinewidth=0),
         )
     )
@@ -318,7 +351,11 @@ def heatmap(metrics: pd.DataFrame, t: str) -> go.Figure:
         plot_bgcolor="rgba(0,0,0,0)",
     )
     fig.update_yaxes(autorange="reversed", showgrid=False)
-    fig.update_xaxes(dtick="M12", tickformat="%Y", showgrid=False)
+    if QUARTERS:
+        fig.update_xaxes(tickvals=[ts(m) for m in MONTHS], ticktext=[month_name(m, True) for m in MONTHS],
+                         tickangle=-45, showgrid=False)  # fmt: skip
+    else:
+        fig.update_xaxes(dtick="M12", tickformat="%Y", showgrid=False)
     return fig
 
 
@@ -361,11 +398,11 @@ def timeline(events: pd.DataFrame, pal: dict, t: str, last: str) -> go.Figure:
         )
         shown.add(text)
     fig.update_layout(
-        height=210,
+        height=250 if QUARTERS else 210,  # quarter names are angled and need room above the legend
         margin=dict(l=4, r=4, t=8, b=4),
         paper_bgcolor="rgba(0,0,0,0)",
         plot_bgcolor="rgba(0,0,0,0)",
-        legend=dict(orientation="h", yanchor="top", y=-0.25, x=0),
+        legend=dict(orientation="h", yanchor="top", y=-0.5 if QUARTERS else -0.25, x=0),
         hovermode="closest",
     )
     rows = len(MODELS)
@@ -451,7 +488,9 @@ def brief(month: str, metrics: pd.DataFrame, drift: pd.DataFrame) -> list[str]:
                 "**Learning makes little difference so far:** every arm is within 1 F1 point of frozen."
             )
     d = drift[(drift["month"] == month) & (drift["arm"] == "frozen")]
-    if len(d):
+    if len(d) and not has_floor(d):
+        out.append("**Drift:** shown as a distance only; this dataset has no noise floor, so no drift alarm.")
+    elif len(d):
         above = [name(x) for x in d[d["above"]]["model"]]
         below = [name(x) for x in d[~d["above"]]["model"]]
         if above:
@@ -470,7 +509,11 @@ def event_sentence(r: pd.Series) -> tuple[str, str]:
     v = re.search(r"\bv(\d+)\b", msg)
     ver = f" v{v.group(1)}" if v else ""
     if kind == "drift":
-        return "⚠️", f"{model} ({arm}) drifts: its features moved beyond the noise floor two months running."
+        n = CFG["alerts"]["reference_drift_periods"]
+        return (
+            "⚠️",
+            f"{model} ({arm}) drifts: its features moved beyond the noise floor {n} {TEXT['period']}s running.",
+        )
     if kind == "drift cleared":
         return "↩️", f"{model} ({arm}) is back within its noise floor."
     if kind == "f1":
@@ -480,7 +523,7 @@ def event_sentence(r: pd.Series) -> tuple[str, str]:
         return "↩️", f"{model} ({arm}) detection recovered."
     if kind == "retrain proposed":
         t = re.search(r"trained on (.+?) \(", msg)
-        period = period_text(t.group(1)) if t else "recent months"
+        period = period_text(t.group(1)) if t else f"recent {TEXT['period']}s"
         return "⏳", f"New {model} model{ver}, trained on {period}, waits for approval."
     if kind == "retrain promoted":
         how = "approved in n8n" if "n8n" in msg else "approved automatically after the timeout"
@@ -522,7 +565,7 @@ def decision_cards(models: pd.DataFrame, events: pd.DataFrame) -> None:
             a, b = st.columns([5, 1], vertical_alignment="center")
             a.markdown(
                 f"⏳ **Decision needed.** A new {name(r['model'])} model is ready, trained on "
-                f"{period_text(r['trained_on'])} (F1 {r['heldout_f1_cutoff']:.1f} on its held-out apps). It replaces "
+                f"{period_text(r['trained_on'])} (F1 {r['heldout_f1_cutoff']:.1f} on its held-out {TEXT['items']}). It replaces "
                 f"the retrained {name(r['model'])} when you approve, or by itself after "
                 f"{CFG['retrain']['approval_timeout_minutes']} minutes."
             )
@@ -547,7 +590,7 @@ def read(sql: str, params: list | None = None) -> pd.DataFrame:
     if not PLAY:
         return state.query(sql, params)
     cache = st.session_state.setdefault("play_cache", {})
-    key = (sql, tuple(params or ()))
+    key = (CFG["dataset"], sql, tuple(params or ()))
     if key not in cache:
         cache[key] = state.query(sql, params)
     return cache[key].copy()
@@ -559,23 +602,27 @@ def page() -> None:
     pal = ARM_COLORS[t]
     head, pick = st.columns([3, 2], vertical_alignment="bottom")
     head.title("Replay monitor")
+    if "dataset" not in st.session_state and st.query_params.get("dataset") in config.datasets():
+        st.session_state["dataset"] = st.query_params["dataset"]
     dataset = pick.selectbox("Dataset", list(DATASETS), format_func=DATASETS.get, key="dataset")
-    if dataset != "apigraph":
+    if dataset not in config.datasets():
         st.info(
-            f"{DATASETS[dataset]} is not connected yet: the platform replays APIGraph only. Its data adapter "
-            "comes first; the dashboard then shows it with the same charts."
+            f"{DATASETS[dataset]} is not connected yet. Its data adapter comes first; the dashboard then "
+            "shows it with the same charts."
         )
         return
-    st.caption(
-        "Android apps from 2013 to 2018, one month at a time. Three detectors, each in three versions: "
-        "frozen as trained on 2012, retrained when you approve, and one that learns every month."
-    )
+    use_dataset(dataset)
+    period, items = TEXT["period"], TEXT["items"]
+    st.caption(TEXT["caption"])
     if not state.db_path().exists() or not state.models_ready():
-        st.info("Waiting for the platform: start it with `uv run tmco-up`; the 2012 models train first.")
+        st.info(
+            f"Waiting for this replay: start the platform with `uv run tmco-up` and switch on "
+            f"`{dataset}_replay_clock` in Dagster (Automation); the models on the {TEXT['pool']} train first."
+        )
         return
-    finished = sorted(read("select month from months")["month"])
+    finished = sorted(read("select month from months")["month"], key=config.period_index)
     if not finished:
-        st.info("The 2012 models are ready; the first month is running.")
+        st.info(f"The models on the {TEXT['pool']} are ready; the first {period} is running.")
         return
     done = playback(finished) if PLAY else finished
     rule = st.session_state.get("rule") or "held-out"
@@ -586,7 +633,8 @@ def page() -> None:
     drift = read(
         "select * from drift where versus = 'reference' and month in (select month from months) order by month"
     )
-    drift["ratio"] = drift["distance"] / drift["floor_p95"]
+    floor = has_floor(drift)
+    drift["ratio"] = drift["distance"] / drift["floor_p95"] if floor else drift["distance"]
     models = read("select * from models")
     events = read("select * from events order by ts desc")
     latest = done[-1]
@@ -608,19 +656,23 @@ def page() -> None:
         c1,
         "Replay " + ("finished" if len(done) == len(MONTHS) else "running" if running else "paused"),
         month_name(latest),
-        f"month {len(done)} of {len(MONTHS)}",
+        f"{period} {len(done)} of {len(MONTHS)}",
     )
     m_last = metrics[metrics["month"] == latest]
     if len(m_last):
         b = m_last.loc[m_last["f1"].idxmax()]
         tile(
             c2,
-            "Best detection this month",
+            f"Best detection this {period}",
             f"F1 {b['f1']:.1f}",
             f"{MODEL_LABELS[b['model']]}, {ARM_SHORT[b['arm']]}",
         )
     d_last = drift[drift["month"] == latest]
-    tile(c3, "Drifting", f"{int(d_last['above'].sum())} of {len(d_last)}", "versions above their noise floor")
+    if floor:
+        above = int(d_last["above"].fillna(False).astype(bool).sum())
+        tile(c3, "Drifting", f"{above} of {len(d_last)}", "versions above their noise floor")
+    else:
+        tile(c3, "Drift", "no floor", "distance shown, no drift alarm")
     pending = models[models["status"] == "pending"]
     tile(
         c4,
@@ -634,11 +686,12 @@ def page() -> None:
     left, right = st.columns([5, 2], vertical_alignment="bottom")
     if PLAY:  # a progress bar: a slider re-created every step makes the page jump to the top
         sel = latest
-        left.progress(len(done) / len(MONTHS), text=f"Month: {month_name(latest)}")
-    else:  # a new key for every new month: the slider jumps to the newest month when one arrives
+        left.progress(len(done) / len(MONTHS), text=f"{period.capitalize()}: {month_name(latest)}")
+    else:  # a new key for every new period: the slider jumps to the newest one when it arrives
         sel = left.select_slider(
-            "Month", options=done, value=done[-1], format_func=month_name, key=f"month-{len(done)}"
-        )
+            period.capitalize(), options=done, value=done[-1], format_func=month_name,
+            key=f"{dataset}-month-{len(done)}",
+        )  # fmt: skip
     right.segmented_control(
         "Cut-off",
         ["held-out", "default"],
@@ -646,15 +699,15 @@ def page() -> None:
         key="rule",
         format_func=lambda r: "held-out max-F1" if r == "held-out" else "score > 0",
         help="Where the score is cut into malware / clean: the cut-off with the best F1 on held-out "
-        "training apps, or the default rule (score above 0).",
+        f"training {items}, or the default rule (score above 0).",
     )
 
-    overview, report = st.tabs(["Overview", f"Month report · {month_name(sel)}"])
+    overview, report = st.tabs(["Overview", f"{period.capitalize()} report · {month_name(sel)}"])
     with overview:
         st.subheader("The whole replay at a glance")
-        show(heatmap(metrics, t), "heatmap")
+        show(heatmap(metrics, t), f"heatmap-{dataset}")
         st.caption(
-            "F1 of every version in every month; brighter is better. Empty cells: months still to come."
+            f"F1 of every version in every {period}; brighter is better. Empty cells: {period}s still to come."
         )
 
         legend(pal)
@@ -668,33 +721,31 @@ def page() -> None:
             )
             marks = firsts.sort_values("month").groupby(["model", "version"]).head(1)
         show(lines_chart(metrics, "f1", pal, t, "F1 (%)", ".1f", sel, latest, f1_range, marks=marks), "f1")
-        st.caption("F1 of the malware class each month. Diamonds: a retrained model goes into use.")
+        st.caption(f"F1 of the malware class each {period}. Diamonds: a retrained model goes into use.")
 
         st.subheader("Learning gain: what updating buys over the frozen model")
         show(gain_chart(metrics, pal, t, sel, latest), "gain")
         st.caption("F1 points above (or below) the frozen model of the same detector.")
 
-        st.subheader("Drift: does each version still see the apps as in its training data?")
-        show(
-            lines_chart(
-                drift,
-                "ratio",
-                pal,
-                t,
-                "drift ÷ noise floor",
-                ".2f",
-                sel,
-                latest,
-                ratio_range or [0, None],
-                1.0,
-                "noise floor",
-            ),
-            "drift",
-        )
-        st.caption(
-            "Above 1: the features that carry the model's score changed more than sampling noise explains "
-            "(top 100 features of 500 apps, against the same number of apps from the training data)."
-        )
+        st.subheader(f"Drift: does each version still see the {items} as in its training data?")
+        if floor:
+            fig = lines_chart(drift, "ratio", pal, t, "drift ÷ noise floor", ".2f", sel, latest,
+                              ratio_range or [0, None], 1.0, "noise floor")  # fmt: skip
+            note = (
+                "Above 1: the features that carry the model's score changed more than sampling noise explains "
+                f"(top 100 features of 500 {items}, against the same number of {items} from the training data)."
+            )
+        else:
+            fig = lines_chart(
+                drift, "ratio", pal, t, "distance from reference", ".3f", sel, latest, ratio_range or [0, 1]
+            )
+            note = (
+                f"Distance (0 to 1) between the top 100 features of the {period}'s {items} and of the held-out "
+                f"training {items}. No noise floor: the {period}s differ too much in size for one, so this "
+                "distance raises no alarm; only F1 does."
+            )
+        show(fig, "drift")
+        st.caption(note)
 
         st.subheader("Events")
         if len(events):
@@ -725,7 +776,7 @@ def page() -> None:
                     for line in [x for x in r["text"].splitlines() if x.strip()]:
                         tab.markdown(line)
                     tab.caption(
-                        f"Written by {r['author']} from this month's numbers; numbers checked against them."
+                        f"Written by {r['author']} from this {period}'s numbers; numbers checked against them."
                     )
             else:
                 for line in brief(sel, metrics, drift):

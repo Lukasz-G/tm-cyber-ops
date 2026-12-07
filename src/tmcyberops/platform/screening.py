@@ -8,9 +8,9 @@ the platform's rules (ops/platform.yaml) with quarters in place of months:
 
 - frozen: the model trained before 2023-07, never updated;
 - retrain: when F1 at the current version's cut-off falls `f1_drop_points` below its held-out F1, a
-  new model is trained from scratch on the last `window_months` / 3 quarters (plus the packages before
+  new model is trained from scratch on the last `window_periods` quarters (plus the packages before
   2023-07 while fewer quarters exist), 10% held out (stratified) for its cut-off. It is approved at
-  once: a batch build has no reviewer. Proposals are at least `repropose_months` / 3 quarters apart;
+  once: a batch build has no reviewer. Proposals are at least `repropose_periods` quarters apart;
 - incremental: after each quarter the current model learns that quarter's packages (FPTM more
   epochs, XGBoost more trees, logistic regression refitted around its weights); its cut-off is chosen
   again on the held-out training packages.
@@ -22,7 +22,7 @@ values in closed form, XGBoost interventional TreeSHAP, logistic regression exac
 version's 100 background packages (stratified; the incremental arm keeps the frozen background). The
 page (screening_page.py) draws those attributions over the code.
 
-Output in work/platform/datadog/: packages.json (one row per package; per model and arm its margin,
+Output in work/platform/datadog/batch/: packages.json (one row per package; per model and arm its margin,
 verdicts and version), metrics.json (per period, model, arm and rule), versions.json (each model
 version: what it learned, cut-off, held-out F1), checks.json (the retrain arm's F1 check after each
 quarter), phi-<model>-<arm>.npy (one row per explained package, in the order of explained.json),
@@ -58,7 +58,8 @@ HELD = "held-out (training period)"
 
 
 def out_dir() -> Path:
-    p = config.home() / "datadog"
+    """The batch build's outputs (the replay of the same data lives one level up, in the dataset's home)."""
+    p = config.home("datadog") / "batch"
     p.mkdir(parents=True, exist_ok=True)
     return p
 
@@ -104,7 +105,7 @@ class Settings:
     @classmethod
     def from_config(cls, cfg: dict) -> Settings:
         r, inc = cfg["retrain"], cfg["incremental"]
-        return cls(cfg["alerts"]["f1_drop_points"], r["window_months"] // 3, r["repropose_months"] // 3,
+        return cls(cfg["alerts"]["f1_drop_points"], r["window_periods"], r["repropose_periods"],
                    inc["fptm_epochs"], inc["xgboost_trees"])  # fmt: skip
 
 
@@ -254,7 +255,7 @@ def run_arms(
 def build(seed: int = 0, cores: int = 4) -> None:
     below_normal_priority()
     os.environ["TMCO_JULIA_THREADS"] = str(cores)
-    cfg = config.load()
+    cfg = config.load("datadog")  # the settings of the Datadog replay: same rules
     s = Settings.from_config(cfg)
     X, rows, feats = codefeatures.load()
     ids = [r["id"] for r in rows]
@@ -344,6 +345,91 @@ def build(seed: int = 0, cores: int = 4) -> None:
                 cells.append(f"{f[0]:9.1f}" if f else " " * 9)
         print(f"{name:28s} " + " ".join(cells))
     print("done:", d)
+
+
+# ---------------------------------------------------------------- what the page shows
+
+RULES = {"held-out": "cutoff", "default": "default"}  # the replay's rule names -> the page's
+
+
+def replay_done() -> int:
+    """Quarters the Datadog replay has finished (0 when it has not started)."""
+    from tmcyberops.platform import state
+
+    with config.use("datadog"):
+        return len(state.done_months()) if state.db_path().exists() else 0
+
+
+def from_batch() -> dict:
+    """The batch build, in the shape the page reads; versions keyed by their number."""
+    d = out_dir()
+    read = lambda name: json.loads((d / name).read_text(encoding="utf-8"))  # noqa: E731
+    versions = {m: {a: {str(v["version"]): v for v in vs} for a, vs in arms.items()}
+                for m, arms in read("versions.json").items()}  # fmt: skip
+    return dict(
+        source="batch", rows=read("packages.json"), metrics=read("metrics.json"), meta=read("meta.json"),
+        explained=read("explained.json"), features=read("features.json"), versions=versions,
+        phi={(m, a): np.load(d / f"phi-{m}-{a}.npy", mmap_mode="r") for m in MODELS for a in ARMS},
+    )  # fmt: skip
+
+
+def from_replay() -> dict | None:
+    """The Datadog replay's finished quarters in the same shape: each package's margin, verdicts and
+    version per model and arm, the versions that scored a quarter, per-quarter metrics and the
+    per-package attributions written by the drift step. None before the first quarter is done."""
+    import pandas as pd
+
+    from tmcyberops.platform import state
+
+    with config.use("datadog"):
+        if not replay_done():
+            return None
+        cfg = config.load()
+        done = sorted(state.done_months(), key=config.period_index)
+        _, rows, feats = codefeatures.load()
+        by_id = {r["id"]: r for r in rows}
+        held = np.load(config.home() / "base_holdout.npz")["y"]
+        models = state.query("select * from models")
+        metrics = state.query("select * from metrics where month in (select month from months)")
+        cut = metrics[metrics["rule"] == "held-out"].set_index(["month", "model", "arm"])
+        explained, phi = [], {(m, a): [] for m in cfg["models"] for a in cfg["arms"]}
+        for q in done:
+            d = config.home() / "periods" / q
+            ids = json.loads((d / "ids.json").read_text(encoding="utf-8"))
+            explained += ids
+            for m, a in phi:
+                c = cut.loc[(q, m, a)]
+                margin = np.load(d / f"{m}-{a}.margin.npy")
+                for pid, mg in zip(ids, margin, strict=True):
+                    r = by_id[pid]
+                    r[f"{m}_{a}_margin"], r[f"{m}_{a}_version"] = float(mg), int(c["version"])
+                    r[f"{m}_{a}_default"], r[f"{m}_{a}_cutoff"] = bool(mg > 0), bool(mg >= c["cutoff"])
+                phi[m, a].append(np.load(d / f"{m}-{a}.phi.npy"))
+        used = metrics[metrics["rule"] == "held-out"].sort_values(
+            "month", key=lambda s: s.map(config.period_index)
+        )
+        firsts = used.groupby(["model", "arm", "version"])["month"].first()
+        versions = {m: {a: {} for a in cfg["arms"]} for m in cfg["models"]}
+        for _, v in models.iterrows():
+            key = (v["model"], v["arm"], int(v["version"]))
+            if key in firsts.index:
+                versions[key[0]][key[1]][str(key[2])] = dict(
+                    version=key[2], learned=v["trained_on"], cutoff=float(v["cutoff"]),
+                    heldout_f1=float(v["heldout_f1_cutoff"]), first_scored=firsts[key],
+                    decided_by=v["decided_by"], status=v["status"],
+                )  # fmt: skip
+        table = pd.DataFrame(dict(
+            period=metrics["month"], model=metrics["model"], arm=metrics["arm"], rule=metrics["rule"].map(RULES),
+            precision=metrics["precision"], recall=metrics["recall"], f1=metrics["f1"],
+            malicious=metrics["malware"], benign=metrics["rows"] - metrics["malware"],
+        ))  # fmt: skip
+        base = models[(models["version"] == 0)].iloc[0]
+        meta = dict(train_end=cfg["train_end"], fit=int(base["rows"]), held=len(held), done=len(done),
+                    periods=len(config.periods(cfg)))  # fmt: skip
+        return dict(
+            source="replay", rows=rows, metrics=table.to_dict("records"), meta=meta, explained=explained,
+            features=feats, versions=versions, phi={k: np.vstack(v) for k, v in phi.items()},
+        )  # fmt: skip
 
 
 if __name__ == "__main__":

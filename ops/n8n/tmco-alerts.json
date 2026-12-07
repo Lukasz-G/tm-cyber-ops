@@ -84,7 +84,7 @@
       "webhookId": "0b6f1e1a-5b1d-4c1e-9a51-0000000000a4",
       "parameters": {
         "resume": "form",
-        "formTitle": "={{ 'Retrain candidate: ' + $('Alert from the platform').item.json.body.model + ' v' + $('Alert from the platform').item.json.body.version }}",
+        "formTitle": "={{ 'Retrain candidate: ' + ($('Alert from the platform').item.json.body.dataset || 'apigraph') + ' · ' + $('Alert from the platform').item.json.body.model + ' v' + $('Alert from the platform').item.json.body.version }}",
         "formDescription": "={{ $('Alert from the platform').item.json.body.message }}",
         "formFields": {
           "values": [
@@ -122,7 +122,7 @@
         "url": "http://host.docker.internal:3000/graphql",
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify({ query: \"mutation($p: ExecutionParams!) { launchRun(executionParams: $p) { __typename ... on LaunchRunSuccess { run { runId } } ... on PythonError { message } } }\", variables: { p: { selector: { repositoryLocationName: 'tmcyberops.platform.definitions', repositoryName: '__repository__', jobName: 'decision' }, runConfigData: { ops: { record_decision: { config: { model: $('Alert from the platform').item.json.body.model, arm: $('Alert from the platform').item.json.body.arm, version: $('Alert from the platform').item.json.body.version, decision: $json.decision, decided_by: 'n8n form' } } } } } } }) }}",
+        "jsonBody": "={{ JSON.stringify({ query: \"mutation($p: ExecutionParams!) { launchRun(executionParams: $p) { __typename ... on LaunchRunSuccess { run { runId } } ... on PythonError { message } } }\", variables: { p: { selector: { repositoryLocationName: 'tmcyberops.platform.definitions', repositoryName: '__repository__', jobName: 'decision' }, runConfigData: { ops: { record_decision: { config: { dataset: $('Alert from the platform').item.json.body.dataset || 'apigraph', model:$('Alert from the platform').item.json.body.model, arm: $('Alert from the platform').item.json.body.arm, version: $('Alert from the platform').item.json.body.version, decision: $json.decision, decided_by: 'n8n form' } } } } } } }) }}",
         "options": {}
       }
     },

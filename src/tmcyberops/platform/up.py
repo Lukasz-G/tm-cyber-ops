@@ -1,10 +1,12 @@
-"""Start the whole platform: n8n (Docker), Dagster (UI, daemon and replay clock) and the dashboard.
+"""Start the whole platform: n8n (Docker), Dagster (UI, daemon and one replay clock per dataset), the
+dashboard and the package screening page.
 
-    uv run tmco-up              start, or continue a replay that was stopped
-    uv run tmco-up --reset      start a new replay (clears the state; trained models are retrained)
-    uv run tmco-up --no-n8n     without Docker
+    uv run tmco-up                    start, or continue the replays that were stopped
+    uv run tmco-up --reset datadog    start that dataset's replay anew (clears its state and models)
+    uv run tmco-up --no-n8n           without Docker
 
-Ctrl+C stops Dagster and the dashboard; n8n keeps running (`docker compose -f ops/docker-compose.yml down`).
+Dagster runs below normal priority, and with it every model it trains (`cores` in ops/platform.yaml).
+Ctrl+C stops Dagster and the pages; n8n keeps running (`docker compose -f ops/docker-compose.yml down`).
 """
 
 from __future__ import annotations
@@ -41,7 +43,7 @@ def start_n8n() -> str:
 
 def install_flow(docker: str) -> str:
     """Import and publish ops/n8n/tmco-alerts.json when it changed since the last start."""
-    stamp = config.home() / "n8n-flow.sha256"
+    stamp = config.root() / "n8n-flow.sha256"
     digest = hashlib.sha256(FLOW.read_bytes()).hexdigest()
     if stamp.exists() and stamp.read_text() == digest:
         return "flow up to date"
@@ -90,18 +92,24 @@ def fail_stale_runs(dagster_home: Path) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="tmco-up", description=__doc__.split("\n\n")[0])
-    ap.add_argument("--reset", action="store_true", help="start a new replay")
+    ap.add_argument(
+        "--reset", metavar="DATASET", choices=config.datasets(), help="start this dataset's replay anew"
+    )
     ap.add_argument("--no-n8n", action="store_true", help="do not start n8n")
     args = ap.parse_args(argv)
 
-    cfg = config.load()
-    home = config.home()
+    cfg = config.load(config.datasets()[0])
     if args.reset:
-        state.reset()
-        for sub in ("months", "models"):
-            shutil.rmtree(home / sub, ignore_errors=True)
-    rid = state.init()
-    dagster_home = home / "dagster_home"
+        with config.use(args.reset):
+            state.reset()
+            for sub in ("periods", "models"):
+                shutil.rmtree(config.home() / sub, ignore_errors=True)
+            (config.home() / "base_holdout.npz").unlink(missing_ok=True)
+    rids = {}
+    for name in config.datasets():
+        with config.use(name):
+            rids[name] = state.init()
+    dagster_home = config.root() / "dagster_home"
     dagster_home.mkdir(exist_ok=True)
     (dagster_home / "dagster.yaml").touch()
     stale = fail_stale_runs(dagster_home)
@@ -109,16 +117,13 @@ def main(argv: list[str] | None = None) -> int:
     env = os.environ | {"DAGSTER_HOME": str(dagster_home), "PYTHONUTF8": "1"}
     svc = cfg["services"]
     n8n = "n8n skipped" if args.no_n8n else start_n8n()
-    dashboard = Path(__file__).with_name("dashboard.py")
-    procs = [
-        subprocess.Popen(
-            [sys.executable, "-m", "dagster", "dev", "-m", "tmcyberops.platform.definitions", "-p", str(svc["dagster_port"])],
-            env=env,
-        ),
-        subprocess.Popen(
+    below = {"creationflags": subprocess.BELOW_NORMAL_PRIORITY_CLASS} if sys.platform == "win32" else {}
+
+    def page(script: str, port: int) -> subprocess.Popen:
+        return subprocess.Popen(
             [
-                sys.executable, "-m", "streamlit", "run", str(dashboard),
-                "--server.port", str(svc["dashboard_port"]), "--server.headless", "true",
+                sys.executable, "-m", "streamlit", "run", str(Path(__file__).with_name(script)),
+                "--server.port", str(port), "--server.headless", "true",
                 "--browser.gatherUsageStats", "false", "--client.toolbarMode", "viewer",
                 # dark navy theme; the chart colours have matching dark steps
                 "--theme.base", "dark", "--theme.backgroundColor", "#0b1220",
@@ -126,14 +131,24 @@ def main(argv: list[str] | None = None) -> int:
                 "--theme.primaryColor", "#7f9cc7",
             ],
             env=env,
+        )  # fmt: skip
+
+    procs = [
+        subprocess.Popen(
+            [sys.executable, "-m", "dagster", "dev", "-m", "tmcyberops.platform.definitions", "-p", str(svc["dagster_port"])],
+            env=env, **below,
         ),
+        page("dashboard.py", svc["dashboard_port"]),
+        page("screening_page.py", svc["screening_port"]),
     ]  # fmt: skip
+    replays = ", ".join(f"{k} {v}" for k, v in rids.items())
     print(
-        f"replay {rid}{f' ({stale} stale runs marked failed)' if stale else ''}\n"
+        f"replays: {replays}{f' ({stale} stale runs marked failed)' if stale else ''}\n"
         f"  dashboard  http://localhost:{svc['dashboard_port']}\n"
-        f"  dagster    http://localhost:{svc['dagster_port']}\n"
+        f"  screening  http://localhost:{svc['screening_port']}\n"
+        f"  dagster    http://localhost:{svc['dagster_port']}  (a dataset's replay clock: Automation)\n"
         f"  n8n        http://localhost:5678  ({n8n})\n"
-        "Ctrl+C stops Dagster and the dashboard.",
+        "Ctrl+C stops Dagster and the pages.",
         flush=True,
     )
     try:

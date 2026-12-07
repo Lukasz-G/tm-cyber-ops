@@ -1,6 +1,6 @@
-"""Month summaries written by language models, provider-agnostic.
+"""Period summaries written by language models, provider-agnostic.
 
-A LangGraph graph fans the month's facts out to every configured model. A model is a name in
+A LangGraph graph fans the period's facts out to every configured model. A model is a name in
 ops/platform.yaml (`llm.models`) with a transport:
 
 * `<provider>/<model>`: called through LiteLLM, with its key in an environment variable from the local,
@@ -20,8 +20,10 @@ import json
 import operator
 import os
 import re
+import shutil
 import subprocess
 import tempfile
+from pathlib import Path
 from typing import Annotated, TypedDict
 
 from tmcyberops.paths import REPO
@@ -30,32 +32,46 @@ from tmcyberops.paths import REPO
 os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
 
 SYSTEM = (
-    "You summarise one month of an Android malware detection replay for a security analyst. "
+    "You summarise one {period} of a replay of {subject} for a security analyst. "
     "Write at most {max_lines} short sentences of plain prose, one per line, no headings, no bullet "
     "symbols, no bold. Give the gist, not a list of numbers: at most five numbers in total. "
     "Use only the facts given; copy numbers exactly as written and add no others. Never round, "
     "approximate or bucket a number: no decades such as 'the high eighties', no 'about' or 'roughly' "
     "before a number; to describe a group, quote its exact lowest and highest numbers or use words "
     "only. Compare the three "
-    "versions of each detector (frozen since 2012, retrained on approval, learning every month) and the "
+    "versions of each detector (frozen since {pool_short}, retrained on approval, learning every {period}) and the "
     "detectors (FPTM, XGBoost, logistic regression); say what changed and what matters. When you name "
     "features, say they contributed most to the model's malware score; never call them malware indicators."
 )
 NUMBER = re.compile(r"\d+(?:\.\d+)?")
 
 
-def prompt(month: str, facts: str) -> str:
-    return f"Month {month}.\n\n{facts}"
+APIGRAPH = dict(period="month", subject="Android malware detection", pool_short="2012")
 
 
-def given(month: str, facts: str) -> str:
-    """Everything the model was told: the instructions (which name the training year) and the facts."""
-    return SYSTEM + "\n" + prompt(month, facts)
+def context(cfg: dict) -> dict:
+    """The dataset's wording for the instructions (platform.yaml `text`)."""
+    t = cfg.get("text") or {}
+    return {k: t.get(k, v) for k, v in APIGRAPH.items()}
+
+
+def system(max_lines: int | str, ctx: dict | None = None) -> str:
+    return SYSTEM.format(max_lines=max_lines, **(ctx or APIGRAPH))
+
+
+def prompt(month: str, facts: str, ctx: dict | None = None) -> str:
+    return f"{(ctx or APIGRAPH)['period'].capitalize()} {month}.\n\n{facts}"
+
+
+def given(month: str, facts: str, ctx: dict | None = None) -> str:
+    """Everything the model was told: the instructions (which name the training period) and the facts."""
+    return system("{max_lines}", ctx) + "\n" + prompt(month, facts, ctx)
 
 
 class Summaries(TypedDict):
     month: str
     facts: str
+    ctx: dict
     drafts: Annotated[dict, operator.or_]
 
 
@@ -87,10 +103,28 @@ def check(text: str, facts: str, max_lines: int) -> str | None:
     return None
 
 
+def cli_path() -> str:
+    """CLAUDE_CLI if that file exists; else `claude` on the PATH; else the newest CLI that a VS Code
+    extension update left in a new versioned folder."""
+    configured = os.environ.get("CLAUDE_CLI", "")
+    if configured and os.path.exists(configured):
+        return configured
+    found = shutil.which("claude")
+    if found:
+        return found
+    ext = Path.home() / ".vscode" / "extensions"
+    binaries = sorted(
+        ext.glob("anthropic.claude-code-*/resources/native-binary/claude*"), key=os.path.getmtime
+    )
+    if binaries:
+        return str(binaries[-1])
+    raise FileNotFoundError(f"Claude CLI not found (CLAUDE_CLI={configured!r})")
+
+
 def claude_cli(model: str, system: str, prompt: str, timeout: float) -> str:
     """One answer from the Claude Code CLI, headless, with no tools and no project settings."""
     cmd = [
-        os.environ["CLAUDE_CLI"], "-p", "--model", model, "--system-prompt", system, "--tools", "",
+        cli_path(), "-p", "--model", model, "--system-prompt", system, "--tools", "",
         "--setting-sources", "", "--strict-mcp-config", "--no-session-persistence",
         "--disable-slash-commands", "--output-format", "json",
     ]  # fmt: skip
@@ -120,22 +154,22 @@ def complete(spec: dict, system: str, prompt: str) -> str:
     return resp.choices[0].message.content or ""
 
 
-def retry_prompt(month: str, facts: str, reason: str) -> str:
+def retry_prompt(month: str, facts: str, reason: str, ctx: dict | None = None) -> str:
     return (
-        f"{prompt(month, facts)}\n\nYour previous draft was rejected ({reason}). Write it again: copy "
+        f"{prompt(month, facts, ctx)}\n\nYour previous draft was rejected ({reason}). Write it again: copy "
         "every number exactly from the facts above, and use words where you would round."
     )
 
 
-def draft(spec: dict, month: str, facts: str, max_lines: int) -> dict:
+def draft(spec: dict, month: str, facts: str, max_lines: int, ctx: dict | None = None) -> dict:
     """{"text", "rejected"}; a draft that fails the check is asked for once more, with the reason.
     The check is always against what the first prompt gave (the reason's numbers are not facts)."""
-    system, known = SYSTEM.format(max_lines=max_lines), given(month, facts)
+    instructions, known = system(max_lines, ctx), given(month, facts, ctx)
     try:
-        text = complete(spec, system, prompt(month, facts)).strip()
+        text = complete(spec, instructions, prompt(month, facts, ctx)).strip()
         reason = check(text, known, max_lines)
         if reason:
-            text = complete(spec, system, retry_prompt(month, facts, reason)).strip()
+            text = complete(spec, instructions, retry_prompt(month, facts, reason, ctx)).strip()
     except Exception as e:  # a provider error must not fail the month
         return {"text": "", "rejected": f"call failed: {type(e).__name__}: {e}"[:300]}
     return {"text": text, "rejected": check(text, known, max_lines)}
@@ -143,7 +177,7 @@ def draft(spec: dict, month: str, facts: str, max_lines: int) -> dict:
 
 def _node(name: str, spec: dict, max_lines: int):
     def run(s: Summaries) -> dict:
-        return {"drafts": {name: draft(spec, s["month"], s["facts"], max_lines)}}
+        return {"drafts": {name: draft(spec, s["month"], s["facts"], max_lines, s["ctx"])}}
 
     return run
 
@@ -161,5 +195,5 @@ def summarise(cfg: dict, month: str, facts: str) -> dict[str, dict]:
         g.add_node(name, _node(name, spec, max_lines))
         g.add_edge(START, name)
         g.add_edge(name, END)
-    out = g.compile().invoke({"month": month, "facts": facts, "drafts": {}})
+    out = g.compile().invoke({"month": month, "facts": facts, "ctx": context(cfg), "drafts": {}})
     return out["drafts"]

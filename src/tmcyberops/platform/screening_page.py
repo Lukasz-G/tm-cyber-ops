@@ -2,9 +2,12 @@
 
     uv run streamlit run src/tmcyberops/platform/screening_page.py --server.port 8502
 
-Reads the output of `python -m tmcyberops.platform.screening build`. Source code is read from the
-archives in memory each time a package is shown, never unpacked or run; URLs, IP addresses, e-mail
-addresses and long encoded strings are masked before display. `?package=<id>` opens one package.
+Reads the Datadog replay on the platform (the quarters it has finished, with the verdicts and model
+versions it used, approvals included) once it has started, else the batch build
+(`python -m tmcyberops.platform.screening build`); `?source=batch` forces the batch build. Source code
+is read from the archives in memory each time a package is shown, never unpacked or run; URLs, IP
+addresses, e-mail addresses and long encoded strings are masked before display. `?package=<id>` opens
+one package.
 """
 
 from __future__ import annotations
@@ -18,7 +21,7 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from tmcyberops.datasets import codefeatures, datadog
-from tmcyberops.platform.screening import ARMS, LABELS, MODELS, out_dir
+from tmcyberops.platform.screening import ARMS, LABELS, MODELS, from_batch, from_replay, replay_done
 
 SHORT = {"fptm": "FPTM", "xgboost": "XGBoost", "logreg": "LR"}
 SHOWN = ("fptm", "xgboost")  # side by side; logistic regression appears in the verdict row
@@ -72,17 +75,11 @@ def tile(col, title: str, value: str, sub: str = "") -> None:
     )
 
 
-@st.cache_resource  # read-only; shared, not copied, so the attribution files stay memory-mapped
-def load():
-    d = out_dir()
-    rows = json.loads((d / "packages.json").read_text(encoding="utf-8"))
-    metrics = pd.DataFrame(json.loads((d / "metrics.json").read_text(encoding="utf-8")))
-    meta = json.loads((d / "meta.json").read_text(encoding="utf-8"))
-    explained = json.loads((d / "explained.json").read_text(encoding="utf-8"))
-    feats = json.loads((d / "features.json").read_text(encoding="utf-8"))
-    versions = json.loads((d / "versions.json").read_text(encoding="utf-8"))
-    phi = {(m, a): np.load(d / f"phi-{m}-{a}.npy", mmap_mode="r") for m in MODELS for a in ARMS}
-    return rows, metrics, meta, explained, feats, versions, phi
+@st.cache_resource(max_entries=3)  # read-only and shared; a new finished quarter is a new key
+def load(source: str, done: int):
+    s = from_replay() if source == "replay" else from_batch()
+    return (s["rows"], pd.DataFrame(s["metrics"]), s["meta"], s["explained"], s["features"], s["versions"],
+            s["phi"])  # fmt: skip
 
 
 @st.cache_data
@@ -107,7 +104,7 @@ def verdict(row: dict, model: str, arm: str) -> tuple[bool, bool]:
 
 
 def version(row: dict, model: str, arm: str) -> dict:
-    return versions[model][arm][row[f"{model}_{arm}_version"]]
+    return versions[model][arm][str(row[f"{model}_{arm}_version"])]
 
 
 def word(mal: bool) -> str:
@@ -132,7 +129,9 @@ def code_html(text: str, heat: dict, top: float, lines: range) -> str:
     return '<div class="code">' + "".join(out) + "</div>"
 
 
-rows, metrics, meta, explained, feats, versions, phi = load()
+done = replay_done()
+results = "batch" if st.query_params.get("source") == "batch" or not done else "replay"
+rows, metrics, meta, explained, feats, versions, phi = load(results, done)
 by_id = {r["id"]: r for r in rows}
 row_of = {pid: i for i, pid in enumerate(explained)}
 test = [by_id[p] for p in explained]
@@ -140,15 +139,22 @@ quarters = sorted({r["quarter"] for r in test})
 end = meta["train_end"][:7]
 
 st.title("Package screening")
+if results == "replay":
+    origin = (
+        f"Results of the platform's replay, {meta['done']} of {meta['periods']} quarters done: the verdicts and "
+        "model versions it used, each retrain approved in n8n or after its approval timeout."
+    )
+else:
+    origin = "Results of the batch build: every retrain approved at once."
 st.caption(
     "Malicious PyPI packages from Datadog's dataset and random PyPI packages from the same quarters, "
     f"matched in size. FPTM, XGBoost and logistic regression are trained on packages published before {end} "
     "and score every later package, quarter by quarter, in three arms: frozen, retrain and incremental. "
-    "Source is read from the archives in memory and never run; URLs, IP addresses, e-mail addresses and "
-    "encoded strings are masked."
+    f"{origin} Source is read from the archives in memory and never run; URLs, IP addresses, e-mail "
+    "addresses and encoded strings are masked."
 )
 n_mal = sum(r["label"] for r in test)
-retrains = {m: len(versions[m]["retrain"]) - 1 for m in MODELS}
+retrains = {m: sum(k != "0" for k in versions[m]["retrain"]) for m in MODELS}
 c = st.columns(5)
 tile(c[0], "Training packages", f"{meta['fit'] + meta['held']:,}", "published before " + end)
 tile(c[1], "Screened after", f"{len(test):,}", f"{n_mal:,} malicious, {len(test) - n_mal:,} benign")
@@ -167,7 +173,7 @@ with tab_quarters:
     fig = make_subplots(rows=1, cols=len(MODELS), shared_yaxes=True, horizontal_spacing=0.035,
                         subplot_titles=[LABELS[x] for x in MODELS])  # fmt: skip
     for k, model in enumerate(MODELS, 1):
-        new_version = {v["first_scored"] for v in versions[model]["retrain"][1:]}
+        new_version = {v["first_scored"] for k, v in versions[model]["retrain"].items() if k != "0"}
         for arm in ARMS:
             d = m[(m["model"] == model) & (m["arm"] == arm)]
             marks = [10 if arm == "retrain" and p in new_version else 6 for p in d["period"]]
