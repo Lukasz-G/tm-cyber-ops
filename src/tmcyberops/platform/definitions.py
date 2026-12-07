@@ -4,8 +4,8 @@
 
 Every dataset in ops/platform.yaml gets assets under its own key prefix (`apigraph/scores`,
 `datadog/scores`, ...), a set-up job, a period job partitioned by its months or quarters, and a replay
-clock (a sensor). A period's run executes six assets in order: scores -> detection and drift -> alert ->
-learn -> summary. The clock starts the next period once the previous one has finished and no retrain
+clock (a sensor). A period's run executes eight assets in order: scores -> detection and drift -> alert ->
+learn -> summary -> agents -> agent_scores. The clock starts the next period once the previous one has finished and no retrain
 candidate waits for a decision (at most the approval timeout); pause a clock in the Dagster UI to stop
 that replay. A failed period stops its replay until it is re-executed. The first dataset's clock starts
 switched on, the others switched off.
@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import dagster as dg
 
+from tmcyberops import agents
 from tmcyberops.platform import config, pipeline, state
 
 ACTIVE = [
@@ -34,6 +35,9 @@ STEPS = [
     ("learn", ["alert"], pipeline.step_learn,
      "Incremental arm learns the period; retrain arm proposes a candidate while its alert is active."),
     ("summary", ["learn"], pipeline.step_summary, "A short text per model and arm; marks the period done."),
+    ("agents", ["summary"], agents.step_agents,
+     "Agents: rule baselines and one model call per role (triage, retrain panel, ops) within the budget."),
+    ("agent_scores", ["agents"], agents.step_scores, "Scores of earlier agent verdicts on this period."),
 ]  # fmt: skip
 
 
@@ -75,7 +79,8 @@ def dataset_definitions(ds: str, first: bool):
             with config.use(ds):
                 c = config.load()
                 pipeline.limit_cores(c)
-                out = fn(c, context.partition_key)
+                extra = {"instance": context.instance} if fn is agents.step_agents else {}
+                out = fn(c, context.partition_key, **extra)
             return dg.MaterializeResult(metadata={k: v for k, v in out.items() if v is not None})
 
         return _asset

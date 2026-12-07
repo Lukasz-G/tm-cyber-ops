@@ -59,10 +59,30 @@ llm:
     # a Claude subscription through the Claude Code CLI (headless), until API keys are set;
     # CLAUDE_CLI in .env is the path to the claude executable
     Claude Sonnet: {litellm: claude-cli/sonnet, key_env: CLAUDE_CLI, timeout_s: 120}
+    Claude Haiku: {litellm: claude-cli/haiku, key_env: CLAUDE_CLI, timeout_s: 120}
     claude-opus: {litellm: anthropic/claude-opus-5-5, key_env: ANTHROPIC_API_KEY}
     claude-sonnet: {litellm: anthropic/claude-sonnet-5-5, key_env: ANTHROPIC_API_KEY}
     kimi: {litellm: moonshot/MODEL-NAME, key_env: MOONSHOT_API_KEY}       # model name comes with the access data
     qwen: {litellm: dashscope/MODEL-NAME, key_env: DASHSCOPE_API_KEY}     # model name comes with the access data
+
+agents:
+  # Agents on the replay (tmcyberops.agents). Rules first: routing, the injection guard and the auditor are
+  # code; a language model is asked once per role and period, with all of that period's cases in one call.
+  # Every verdict is stored with its tokens and cost and scored on the next period; zero-token rule
+  # baselines get the same cases and the same score, so a model has to beat them to earn its tokens.
+  run_with_replay: true           # the period job's `agents` and `agent_scores` assets; false: CLI only
+  horizon_periods: 1              # a verdict at period t is scored on period t+1
+  budget:                         # per dataset and period; a role whose call would exceed it runs rules only
+    calls: 3
+    input_tokens: 30000
+  roles:                          # model: a name from llm.models; null or no key: rule baselines only
+    # Triage and panel: rules decide. On both finished replays the rule that always acts was right at
+    # least as often as Claude Sonnet or Claude Haiku (README, Agents); `--model` asks one for comparison.
+    # effort low: thinking is most of a short answer's output tokens (Sonnet, one panel call: 1,724
+    # output tokens at the default effort, 738 at low)
+    triage: {model: null, effort: low, words: 20}
+    panel: {model: null, effort: low, words: 20}
+    ops: {model: Claude Haiku, effort: low, words: 25}  # asked only for failures no signature explains
 
 datasets:
   apigraph:

@@ -495,14 +495,28 @@ def step_alert(cfg: dict, month: str) -> dict:
 
 def step_learn(cfg: dict, month: str) -> dict:
     """Update the learning arms with the labels of `month`. The frozen arm never changes."""
-    out = {}
+    out, proposals = {}, []
     if "incremental" in cfg["arms"]:
         X, y = data.get().period(month)
         for model in cfg["models"]:
             out[f"{model}/incremental"] = learn_incremental(cfg, model, month, X, y)
     if "retrain" in cfg["arms"]:
         for model in cfg["models"]:
-            out[f"{model}/retrain"] = learn_retrain(cfg, model, month)
+            out[f"{model}/retrain"], proposal = learn_retrain(cfg, model, month)
+            if proposal:
+                proposals.append(proposal)
+    if proposals:  # the retrain panel's case goes into the approval form with the proposal
+        cases = {}
+        if (cfg.get("agents") or {}).get("run_with_replay"):
+            from tmcyberops.agents import supervisor
+
+            cases = supervisor.panel_case(cfg, month)
+        for ev, v in proposals:  # stored by learn_retrain; record how n8n took it
+            ev = send(cfg, ev, version=v, case=cases.get(ev["model"], ""))
+            state.execute(
+                "update events set delivery = ?, link = ? where ts = ? and month = ? and model = ? and kind = ?",
+                [ev["delivery"], ev["link"], ev["ts"], month, ev["model"], ev["kind"]],
+            )
     return out
 
 
@@ -542,23 +556,23 @@ def learn_incremental(cfg: dict, model: str, month: str, X: np.ndarray, y: np.nd
     return f"v{v}"
 
 
-def learn_retrain(cfg: dict, model: str, month: str) -> str:
-    """While the retrain arm's alert is active, train a candidate on the recent labelled months and ask
-    for approval; at most one candidate waits at a time."""
+def learn_retrain(cfg: dict, model: str, month: str) -> tuple[str, tuple[dict, int] | None]:
+    """While the retrain arm's alert is active, train a candidate on the recent labelled months; at most
+    one candidate waits at a time. Returns the status and the proposal (event, version) to send."""
     rc = cfg["retrain"]
     rows = state.query("select * from models where model = ? and arm = 'retrain'", [model])
     if (rows["status"] == "pending").any():
-        return "candidate awaiting approval"
+        return "candidate awaiting approval", None
     if not len(
         state.query("select 1 from alert_state where model = ? and arm = 'retrain' and active", [model])
     ):
-        return "no alert"
+        return "no alert", None
     proposed = rows["proposed_month"].dropna()
     if (
         len(proposed)
         and month_index(month) - month_index(max(proposed, key=month_index)) < rc["repropose_periods"]
     ):
-        return "proposed recently"
+        return "proposed recently", None
 
     window = [m for m in config.periods(cfg) if month_index(m) <= month_index(month)][-rc["window_periods"] :]
     parts = [data.get().period(m) for m in window]
@@ -596,9 +610,10 @@ def learn_retrain(cfg: dict, model: str, month: str) -> str:
         f"{stats['heldout_f1_cutoff']:.1f}. Approve or reject; it replaces the current model by itself after "
         f"{rc['approval_timeout_minutes']} min."
     )
-    ev = send(cfg, event_row(month, model, "retrain", "retrain proposed", msg), version=v)
+    # stored before the panel runs: the panel reads the period's proposals from the events
+    ev = event_row(month, model, "retrain", "retrain proposed", msg)
     state.append("events", [ev])
-    return f"candidate v{v} proposed"
+    return f"candidate v{v} proposed", (ev, v)
 
 
 def step_summary(cfg: dict, month: str) -> dict:

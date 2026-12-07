@@ -85,7 +85,7 @@
       "parameters": {
         "resume": "form",
         "formTitle": "={{ 'Retrain candidate: ' + ($('Alert from the platform').item.json.body.dataset || 'apigraph') + ' · ' + $('Alert from the platform').item.json.body.model + ' v' + $('Alert from the platform').item.json.body.version }}",
-        "formDescription": "={{ $('Alert from the platform').item.json.body.message }}",
+        "formDescription": "={{ $('Alert from the platform').item.json.body.message + ($('Alert from the platform').item.json.body.case ? '\\n\\n' + $('Alert from the platform').item.json.body.case : '') }}",
         "formFields": {
           "values": [
             {

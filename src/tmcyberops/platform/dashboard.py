@@ -2,12 +2,13 @@
 
 Overview: status, a decision if one is waiting, the whole replay as a heatmap, detection, learning
 gain and drift per model (one line per learning arm), and the events on a timeline. Period report: the
-month or quarter in brief (by language models when configured) and what the model looks at. Started by
-`tmco-up`; refreshes itself.
+month or quarter in brief (by language models when configured) and what the model looks at. Agents:
+their record next to the rule baselines (right share, tokens, cost) and their verdicts of the period.
+Started by `tmco-up`; refreshes itself.
 
 Playback, for recordings: http://localhost:8501/?playback=2 shows the finished periods again from the
 first one, one more every 2 seconds; `&dataset=datadog` picks the dataset. Nothing is recomputed; the
-stored results are revealed in order.
+stored results are revealed in order. `?dataset=datadog&period=2026Q1` opens a period.
 """
 
 from __future__ import annotations
@@ -584,6 +585,105 @@ def playback(done: list[str]) -> list[str]:
     return done[: max(1, min(len(done), 1 + int((time.time() - start) / PLAY)))]
 
 
+ROLE_TEXT = {
+    "triage": ("Alert triage", "escalate, watch or close each new alert; right if the alert held (or cleared) next"),
+    "panel": ("Retrain panel", "approve or reject each candidate; right if the candidate beat the version in use next"),
+    "ops": ("Ops", "diagnose platform failures; right if the failure did not recur next"),
+}  # fmt: skip
+RULE_RUNNERS = {"always-escalate", "by-arm", "always-approve", "held-out", "signatures"}
+
+
+def agents_view(sel: str) -> None:
+    """Agents: their record over the replay (right share, tokens, cost) next to the rule baselines, and
+    their verdicts for the selected period."""
+    period = TEXT["period"]
+    try:
+        v = read("select * from agent_verdicts")
+        c = read("select * from agent_calls")
+    except Exception:  # a replay state from before the agents
+        v = c = pd.DataFrame()
+    if not len(v):
+        st.info(
+            "No agent verdicts yet: they appear after each period (Dagster asset `agents`), or run "
+            f"`uv run python -m tmcyberops.agents run --dataset {CFG['dataset']}`."
+        )
+        return
+    st.subheader("Agents and their rule baselines")
+    st.caption(
+        f"Each {period}, rules decide first at no token cost; a language model then gets all of the "
+        f"{period}'s cases of a role in one call. Every verdict is judged on the next {period}."
+    )
+    calls = c[c["input_tokens"] > 0]
+    total = calls[["input_tokens", "output_tokens", "cost_usd"]].sum()
+    t1, t2, t3, t4 = st.columns(4)
+    tile(t1, "Model calls", f"{len(calls)}", f"over {v['month'].nunique()} {period}s with cases")
+    tile(t2, "Input tokens", f"{int(total['input_tokens']):,}", "all calls, retries included")
+    tile(t3, "Output tokens", f"{int(total['output_tokens']):,}", "thinking included")
+    tile(t4, "Cost", f"${total['cost_usd']:.2f}", "list price of the calls")
+    for role, (title, rule_text) in ROLE_TEXT.items():
+        r = v[v["role"] == role]
+        if not len(r):
+            continue
+        g = r.groupby("runner").agg(
+            cases=("case_id", "size"), scored=("score", "count"), right=("score", "mean")
+        )
+        k = c[c["role"] == role].groupby("runner").agg(
+            calls=("input_tokens", lambda s: int((s > 0).sum())), tokens=("input_tokens", "sum"),
+            out=("output_tokens", "sum"), cost=("cost_usd", "sum"),
+        )  # fmt: skip
+        g = g.join(k).reset_index()
+        g["kind"] = np.where(g["runner"].isin(RULE_RUNNERS), "rule", "model")
+        g["right"] = 100 * g["right"]
+        g["per call"] = np.where(g["calls"] > 0, g["cost"] / g["calls"].clip(lower=1), np.nan)
+        g["right"] = g["right"].where(g["scored"] > 0)
+        st.markdown(f"**{title}**: {rule_text}.")
+        st.dataframe(
+            g[["runner", "kind", "cases", "scored", "right", "calls", "tokens", "out", "cost", "per call"]],
+            hide_index=True, width="stretch",
+            column_config={
+                "right": st.column_config.ProgressColumn("right %", format="%.0f", min_value=0, max_value=100),
+                "tokens": st.column_config.NumberColumn("input tokens", format="%d"),
+                "out": st.column_config.NumberColumn("output tokens", format="%d"),
+                "cost": st.column_config.NumberColumn("cost $", format="%.3f"),
+                "per call": st.column_config.NumberColumn("$ per call", format="%.4f"),
+            },
+        )  # fmt: skip
+
+    st.subheader(f"This {period}: {month_name(sel)}")
+    brief = c[(c["month"] == sel) & (c["role"] == "supervisor")]
+    if len(brief):
+        st.markdown(f"**Brief.** {brief['output'].iloc[0]}")
+    now = v[v["month"] == sel].copy()
+    if not len(now):
+        st.caption(f"No alerts, retrain candidates or failures in this {period}.")
+        return
+    now["version"] = now.apply(
+        lambda r: f"{MODEL_LABELS.get(r['model'], r['model'] or '')} {r['arm'] or ''} v{int(r['version'])}"
+        if pd.notna(r["version"]) else r["kind"], axis=1,
+    )  # fmt: skip
+    last = sel == MONTHS[-1]
+    now["right"] = (
+        now["score"].map({1.0: "yes", 0.0: "no"}).fillna(f"no next {period}" if last else "pending")
+    )
+    show_cols = ["role", "case_id", "version", "runner", "verdict", "cause", "text", "outcome", "right"]
+    shown = (
+        now.sort_values(["role", "case_id", "runner"])[show_cols]
+        .astype(object)
+        .where(lambda d: d.notna(), "")
+    )
+    st.dataframe(shown, hide_index=True, width="stretch")
+    with st.expander("What the models were given and answered (for checking)"):
+        for _, r in c[(c["month"] == sel) & (c["input_tokens"] > 0)].iterrows():
+            st.markdown(
+                f"**{r['role']} · {r['runner']}**: {int(r['input_tokens'])} input, {int(r['output_tokens'])} "
+                f"output tokens, ${r['cost_usd']:.4f}, {r['seconds']:.0f} s, {int(r['attempts'])} attempt(s)"
+                + (f"; auditor: {r['audit']}" if r["audit"] else "")
+                + (f"; guard: {r['guard']}" if r["guard"] else "")
+            )
+            st.code(r["facts"], language=None, wrap_lines=True)
+            st.code(r["output"], language="json", wrap_lines=True)
+
+
 def read(sql: str, params: list | None = None) -> pd.DataFrame:
     """A query; in playback the result is kept for the session. Playback shows finished months only,
     and a running replay holds the database for seconds at a time, which would stall the playback."""
@@ -688,9 +788,10 @@ def page() -> None:
         sel = latest
         left.progress(len(done) / len(MONTHS), text=f"{period.capitalize()}: {month_name(latest)}")
     else:  # a new key for every new period: the slider jumps to the newest one when it arrives
+        start = st.query_params.get("period")  # ?period=2026Q1 opens that period
         sel = left.select_slider(
-            period.capitalize(), options=done, value=done[-1], format_func=month_name,
-            key=f"{dataset}-month-{len(done)}",
+            period.capitalize(), options=done, value=start if start in done else done[-1],
+            format_func=month_name, key=f"{dataset}-month-{len(done)}",
         )  # fmt: skip
     right.segmented_control(
         "Cut-off",
@@ -702,7 +803,11 @@ def page() -> None:
         f"training {items}, or the default rule (score above 0).",
     )
 
-    overview, report = st.tabs(["Overview", f"{period.capitalize()} report · {month_name(sel)}"])
+    overview, report, agents_tab = st.tabs(
+        ["Overview", f"{period.capitalize()} report · {month_name(sel)}", f"Agents · {month_name(sel)}"]
+    )
+    with agents_tab:
+        agents_view(sel)
     with overview:
         st.subheader("The whole replay at a glance")
         show(heatmap(metrics, t), f"heatmap-{dataset}")

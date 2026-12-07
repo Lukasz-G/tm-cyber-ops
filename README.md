@@ -96,10 +96,11 @@ flowchart LR
         drift --> alert["alert"]
         alert --> learn["learn<br/>incremental and retrain arms"]
         learn --> summary["summary<br/>template + LLM"]
+        summary --> agents["agents<br/>rules; an LLM for unknown failures"]
     end
-    summary --> state[("DuckDB state")]
+    agents --> state[("DuckDB state")]
     state --> dashboard["Streamlit dashboard"]
-    alert -- "retrain proposed" --> n8n["n8n approval form"]
+    learn -- "retrain proposed<br/>+ the retrain panel's case" --> n8n["n8n approval form"]
     n8n -- "approve / reject" --> decision["Dagster job: decision"]
     decision --> state
 ```
@@ -112,6 +113,7 @@ flowchart LR
 | alert | raised when the distance stays above its floor for two months, or when F1 falls 15 points below its held-out value |
 | learn | the incremental arm learns the month; the retrain arm proposes a candidate while its alert is active |
 | summary | a template text per detector and arm, and a summary of the month from each configured language model; every number in a model's draft must occur in the facts it was given |
+| agents | alert triage, the retrain panel and an ops check: rules decide; a language model is asked, in one call with all of the month's cases, for failures no known signature explains, and on request for comparison; every verdict is scored on the next month (see [Agents](#agents)) |
 
 ## Detectors and learning arms
 
@@ -126,6 +128,50 @@ The Tsetlin machine and XGBoost are trained on the same splits, with the same th
 same noise-floor protocol, and both are reported. Attributions are exact for the Tsetlin machine
 (closed form) and for logistic regression; XGBoost uses interventional TreeSHAP against a stated
 background of 100 training rows.
+
+## Agents
+
+Three agents read the replay state and give verdicts; none of them can change it:
+
+- alert triage escalates, watches or closes each new alert;
+- a retrain panel argues for and against each retrain candidate, and its case goes into the approval
+  form;
+- an ops check diagnoses platform failures.
+
+Rules decide first and cost no tokens. A language model then receives all of a period's cases for a
+role in one call, at low reasoning effort. Its answer is checked by code before it is stored. Every
+verdict is scored on the next period. A triage verdict is right if an escalated alert is still below its
+line one period later, or a watched or closed one has cleared. A panel verdict is right if an approved
+candidate's F1 is at least that of the version it replaces, or a rejected one's is lower. Two rule
+baselines per role get the same cases and the same score. Details: [docs/platform.md](docs/platform.md#agents).
+
+We ran both finished replays with Claude Sonnet and Claude Haiku. APIGraph covers 72 months and
+Datadog 12 quarters. The table gives the share of verdicts that were right; the number of scored
+verdicts is in brackets.
+
+| role | replay | Sonnet | Haiku | rule: always act | rule: second baseline |
+|---|---|---|---|---|---|
+| retrain panel | APIGraph | 53.8 (26) | 42.9 (28) | 96.4 (28), always approve | 96.4 (28), held-out F1 |
+| retrain panel | Datadog | 21.4 (14) | 28.6 (14) | 78.6 (14), always approve | 78.6 (14), held-out F1 |
+| alert triage | APIGraph | 29.1 (55) | 38.6 (57) | 68.4 (57), always escalate | 64.9 (57), by arm |
+| alert triage | Datadog | 53.6 (28) | 48.6 (37) | 48.6 (37), always escalate | 51.4 (37), by arm |
+
+On both replays the models were right less often than the rule that always acts, with one tie. On the
+28 Datadog alerts Sonnet triaged, always escalating is also right in 53.6%: Sonnet escalated 26 of
+them. Both models rejected most candidates. On
+APIGraph, 27 of 28 candidates scored at least as well as the version they would have replaced in the
+next month, and 11 of 14 on Datadog. In triage both models mostly answered "watch", while 68.4% of the
+APIGraph alerts persisted into the next month. The panel's facts listed the F1 of the version in use
+under the label "retrain", next to the candidate. We did not rerun these replays after seeing the
+results. Since then the facts label that series "in use" with its version; the change is to be tested
+on the next replay, not on these two. Triage and the panel now run on their first rule by default
+(always escalate; held-out F1, whose case goes into the approval form), and a model is asked only for
+comparison. Ops keeps Claude Haiku for failures that no known signature explains.
+
+The 76 Sonnet calls used 177,276 input and 71,394 output tokens ($1.45 at list price). The 74 Haiku
+calls used 126,877 input and 104,442 output tokens ($0.10). A model's verdicts are missing for a
+period when its answer failed the check twice: Sonnet's answers often ran over the 20-word limit or
+quoted numbers not in its facts.
 
 ## Running it
 
@@ -191,7 +237,7 @@ is never redistributed here. Each has a card in `datasets/<name>/DATASET_CARD.md
 ## Roadmap
 
 1. More datasets on the platform: BODMAS, then AnoShift; npm packages next to PyPI.
-2. Agents with tools: alert triage, and a review of each retraining proposal before the approval form.
+2. More agent roles: questions about a period, drift and package explanations, model cards, label checks.
 3. A comparison of language models (Claude, Kimi, Qwen) on the same month summaries.
 4. The Tsetlin machine served to agents as an MCP tool.
 

@@ -121,13 +121,19 @@ def cli_path() -> str:
     raise FileNotFoundError(f"Claude CLI not found (CLAUDE_CLI={configured!r})")
 
 
-def claude_cli(model: str, system: str, prompt: str, timeout: float) -> str:
-    """One answer from the Claude Code CLI, headless, with no tools and no project settings."""
+def claude_cli(
+    model: str, system: str, prompt: str, timeout: float, effort: str | None = None
+) -> tuple[str, dict]:
+    """One answer from the Claude Code CLI, headless, with no tools and no project settings, and its
+    token use (input counts cached and newly cached tokens too: the CLI adds its own system text).
+    `effort` (low, medium, high) bounds the model's thinking, which is most of a short answer's output."""
     cmd = [
         cli_path(), "-p", "--model", model, "--system-prompt", system, "--tools", "",
         "--setting-sources", "", "--strict-mcp-config", "--no-session-persistence",
         "--disable-slash-commands", "--output-format", "json",
     ]  # fmt: skip
+    if effort:
+        cmd += ["--effort", effort]
     r = subprocess.run(
         cmd, input=prompt, capture_output=True, text=True, encoding="utf-8", errors="replace",
         cwd=tempfile.gettempdir(), timeout=timeout,
@@ -135,23 +141,44 @@ def claude_cli(model: str, system: str, prompt: str, timeout: float) -> str:
     out = json.loads(r.stdout or "{}")
     if r.returncode != 0 or out.get("is_error"):
         raise RuntimeError(f"claude CLI failed: {(out.get('result') or r.stderr)[-300:]}")
-    return out.get("result", "")
+    u = out.get("usage") or {}
+    usage = dict(
+        input_tokens=int(u.get("input_tokens", 0))
+        + int(u.get("cache_creation_input_tokens", 0))
+        + int(u.get("cache_read_input_tokens", 0)),
+        output_tokens=int(u.get("output_tokens", 0)),
+        cost_usd=float(out.get("total_cost_usd") or 0.0),
+    )
+    return out.get("result", ""), usage
 
 
-def complete(spec: dict, system: str, prompt: str) -> str:
+def complete_with_usage(spec: dict, system: str, prompt: str) -> tuple[str, dict]:
+    """The model's answer and {input_tokens, output_tokens, cost_usd}."""
     timeout = float(spec.get("timeout_s", 60))
     transport, _, model = spec["litellm"].partition("/")
     if transport == "claude-cli":
-        return claude_cli(model, system, prompt, timeout)
+        return claude_cli(model, system, prompt, timeout, spec.get("effort"))
     import litellm
 
+    extra = {"reasoning_effort": spec["effort"], "drop_params": True} if spec.get("effort") else {}
     resp = litellm.completion(
         model=spec["litellm"],
         messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}],
         max_tokens=int(spec.get("max_tokens", 400)),
         timeout=timeout,
+        **extra,
     )
-    return resp.choices[0].message.content or ""
+    try:
+        cost = float(litellm.completion_cost(completion_response=resp))
+    except Exception:  # a model missing from LiteLLM's price table
+        cost = 0.0
+    u = resp.usage
+    usage = dict(input_tokens=int(u.prompt_tokens), output_tokens=int(u.completion_tokens), cost_usd=cost)
+    return resp.choices[0].message.content or "", usage
+
+
+def complete(spec: dict, system: str, prompt: str) -> str:
+    return complete_with_usage(spec, system, prompt)[0]
 
 
 def retry_prompt(month: str, facts: str, reason: str, ctx: dict | None = None) -> str:

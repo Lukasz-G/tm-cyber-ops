@@ -46,6 +46,15 @@ create table if not exists events (
 create table if not exists alert_state (
     model varchar, arm varchar, kind varchar, active boolean, primary key (model, arm, kind));
 create table if not exists months (month varchar primary key, ts timestamp);
+create table if not exists agent_calls (
+    call_id varchar primary key, ts timestamp, month varchar, role varchar, runner varchar, cases integer,
+    input_tokens integer, output_tokens integer, cost_usd double, seconds double, attempts integer,
+    audit varchar, guard varchar, facts varchar, output varchar);
+create table if not exists agent_verdicts (
+    month varchar, role varchar, runner varchar, case_id varchar, call_id varchar, model varchar, arm varchar,
+    version integer, kind varchar, verdict varchar, cause varchar, text varchar, outcome varchar,
+    score double, scored_ts timestamp, primary key (month, role, runner, case_id));
+alter table agent_calls add column if not exists retry_reasons varchar;
 """
 
 
