@@ -145,6 +145,8 @@ line one period later, or a watched or closed one has cleared. A panel verdict i
 candidate's F1 is at least that of the version it replaces, or a rejected one's is lower. Two rule
 baselines per role get the same cases and the same score. Details: [docs/platform.md](docs/platform.md#agents).
 
+![The dashboard's Agents tab on Datadog, 2026Q1: each role's record next to its rule baselines, the quarter's verdicts, and what the models were given and answered](docs/media/agents.gif)
+
 We ran both finished replays with Claude Sonnet and Claude Haiku. APIGraph covers 72 months and
 Datadog 12 quarters. The table gives the share of verdicts that were right; the number of scored
 verdicts is in brackets.

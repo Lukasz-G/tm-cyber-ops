@@ -610,8 +610,9 @@ def agents_view(sel: str) -> None:
         return
     st.subheader("Agents and their rule baselines")
     st.caption(
-        f"Each {period}, rules decide first at no token cost; a language model then gets all of the "
-        f"{period}'s cases of a role in one call. Every verdict is judged on the next {period}."
+        f"Each {period}, rules decide at no token cost. A language model is asked only where a role has one "
+        f"(`agents.roles`; by default ops, for failures no known signature explains) or for comparison, with "
+        f"all of the {period}'s cases of a role in one call. Every verdict is judged on the next {period}."
     )
     calls = c[c["input_tokens"] > 0]
     total = calls[["input_tokens", "output_tokens", "cost_usd"]].sum()
@@ -677,8 +678,8 @@ def agents_view(sel: str) -> None:
             st.markdown(
                 f"**{r['role']} · {r['runner']}**: {int(r['input_tokens'])} input, {int(r['output_tokens'])} "
                 f"output tokens, ${r['cost_usd']:.4f}, {r['seconds']:.0f} s, {int(r['attempts'])} attempt(s)"
-                + (f"; auditor: {r['audit']}" if r["audit"] else "")
-                + (f"; guard: {r['guard']}" if r["guard"] else "")
+                + (f"; auditor: {r['audit']}" if isinstance(r["audit"], str) and r["audit"] else "")
+                + (f"; guard: {r['guard']}" if isinstance(r["guard"], str) and r["guard"] else "")
             )
             st.code(r["facts"], language=None, wrap_lines=True)
             st.code(r["output"], language="json", wrap_lines=True)
