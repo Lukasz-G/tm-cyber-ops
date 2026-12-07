@@ -210,16 +210,30 @@ def reference_rows(cfg: dict, rng: np.random.Generator, hold: np.ndarray, y: np.
     return pick(rng, hold, y, s["explain_rows"] - s["explain_malware"], s["explain_malware"])
 
 
-def bootstrap(cfg: dict) -> list[dict]:
-    """Train every model on the pool, choose its held-out cut-off and build its drift reference."""
-    limit_cores(cfg)
+def split(cfg: dict, y: np.ndarray, seed: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Held-out, fit, background and reference rows of a training set, as indices into y. The set-up
+    draws with seed 0, a retrain candidate with its period's index; the batch build of package screening
+    (screening.py) calls this too, so both make the same draws."""
     s = cfg["sample"]
-    X, y = data.get().pool()
-    rng = np.random.default_rng(0)
+    y = np.asarray(y, bool)
+    rng = np.random.default_rng(seed)
     hold = stratified_holdout(rng, y, s["holdout_share"])
     fit = np.setdiff1d(np.arange(len(y)), hold)
     bg = pick(rng, fit, y, s["background_rows"] - s["background_malware"], s["background_malware"])
     ref = reference_rows(cfg, rng, hold, y)
+    return hold, fit, bg, ref
+
+
+def incremental_offset(month: str) -> int:
+    """Shift of the Tsetlin machine's training-order seed when it learns a period (the batch build too)."""
+    return 100 * month_index(month)
+
+
+def bootstrap(cfg: dict) -> list[dict]:
+    """Train every model on the pool, choose its held-out cut-off and build its drift reference."""
+    limit_cores(cfg)
+    X, y = data.get().pool()
+    hold, fit, bg, ref = split(cfg, y, 0)
     other = np.setdiff1d(hold, ref)
     # held-out pool rows, kept for the incremental arm's cut-off and reference
     np.savez(config.home() / "base_holdout.npz", X=X[hold], y=y[hold], ref=np.searchsorted(hold, ref))
@@ -502,7 +516,7 @@ def learn_incremental(cfg: dict, model: str, month: str, X: np.ndarray, y: np.nd
     d = model_dir(model, "incremental", v)
     d.mkdir(parents=True, exist_ok=True)
     if model == "fptm":
-        new = det.update(X, y, epochs=inc["fptm_epochs"], workdir=d, rng_offset=100 * month_index(month))
+        new = det.update(X, y, epochs=inc["fptm_epochs"], workdir=d, rng_offset=incremental_offset(month))
     elif model == "xgboost":
         new = det.update(X, y, trees=inc["xgboost_trees"])
     else:
@@ -531,7 +545,7 @@ def learn_incremental(cfg: dict, model: str, month: str, X: np.ndarray, y: np.nd
 def learn_retrain(cfg: dict, model: str, month: str) -> str:
     """While the retrain arm's alert is active, train a candidate on the recent labelled months and ask
     for approval; at most one candidate waits at a time."""
-    rc, s = cfg["retrain"], cfg["sample"]
+    rc = cfg["retrain"]
     rows = state.query("select * from models where model = ? and arm = 'retrain'", [model])
     if (rows["status"] == "pending").any():
         return "candidate awaiting approval"
@@ -554,11 +568,7 @@ def learn_retrain(cfg: dict, model: str, month: str) -> str:
         trained_on = f"{text(cfg, 'pool')} + {trained_on}"
     X = np.vstack([p[0] for p in parts])
     y = np.concatenate([p[1] for p in parts])
-    rng = np.random.default_rng(month_index(month))
-    hold = stratified_holdout(rng, y, s["holdout_share"])
-    fit = np.setdiff1d(np.arange(len(y)), hold)
-    bg = pick(rng, fit, y, s["background_rows"] - s["background_malware"], s["background_malware"])
-    ref = reference_rows(cfg, rng, hold, y)
+    hold, fit, bg, ref = split(cfg, y, month_index(month))
     other = np.setdiff1d(hold, ref)
 
     v = next_version(model, "retrain")

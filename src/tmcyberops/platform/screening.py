@@ -47,7 +47,7 @@ from tmcyberops.models.base import f1, max_f1_cutoff, precision_recall_f1
 from tmcyberops.models.logreg import LogRegDetector
 from tmcyberops.models.tm import TsetlinDetector
 from tmcyberops.models.xgb import XGBoostDetector
-from tmcyberops.platform import config
+from tmcyberops.platform import config, pipeline
 
 TRAIN_END = "2023-07-01"
 MODELS = ("fptm", "xgboost", "logreg")
@@ -129,9 +129,11 @@ class Version:
                     background=[ids[i] for i in self.background])  # fmt: skip
 
 
-def _learn_more(det, X: np.ndarray, y: np.ndarray, k: int, s: Settings, workdir: Path):
-    if isinstance(det, TsetlinDetector):
-        return det.update(X, y, epochs=s.fptm_epochs, workdir=workdir, rng_offset=100 * (k + 1))
+def _learn_more(det, X: np.ndarray, y: np.ndarray, q: str, s: Settings, workdir: Path):
+    if isinstance(det, TsetlinDetector):  # the replay's training-order seed for this quarter
+        return det.update(
+            X, y, epochs=s.fptm_epochs, workdir=workdir, rng_offset=pipeline.incremental_offset(q)
+        )
     if isinstance(det, XGBoostDetector):
         return det.update(X, y, trees=s.xgboost_trees)
     return det.update(X, y)
@@ -147,17 +149,20 @@ def run_arms(
     make: Callable[[Path], object],
     s: Settings,
     root: Path,
-    seed: int = 0,
+    cfg: dict | None = None,
     log: Callable[[str], None] = lambda m: None,
 ) -> dict:
     """The three arms of one detector over the test quarters.
 
     `quarter` holds each row's test quarter, "" for rows of the training period; `fit` and `held` are
     training-period rows; `make(workdir)` returns an untrained detector. Each quarter is first scored
-    and explained by every arm's current version; only then do the learning arms see its labels.
+    and explained by every arm's current version; only then do the learning arms see its labels. A
+    retrain candidate's held-out rows and background are drawn as the platform's replay draws them
+    (pipeline.split with the quarter's index, `cfg` sample settings; default: the Datadog config).
     Returns per arm the per-row margin, cut-off and version (NaN / -1 where an arm did not score), the
     attributions of the test rows in row order, the versions, and the retrain arm's checks.
     """
+    cfg = cfg or config.load("datadog")
     n = len(y)
     quarters = sorted(set(quarter) - {""})
     test = np.flatnonzero(quarter != "")
@@ -217,10 +222,8 @@ def run_arms(
             learned = f"{window[0]}..{window[-1]}" if len(window) > 1 else window[0]
             if k + 1 < s.window:
                 rows, learned = np.concatenate([pool, rows]), f"{POOL} + {learned}"
-            rng = np.random.default_rng(1000 * seed + k + 1)
-            h = _stratified(rows, y, 0.1, rng)
-            fr = np.setdiff1d(rows, h)
-            bg = _stratified(fr, y, len(background), rng)
+            hold_w, fit_w, bg_w, _ = pipeline.split(cfg, y[rows], config.period_index(q))
+            h, fr, bg = rows[hold_w], rows[fit_w], rows[bg_w]
             number = len(versions["retrain"])
             det = make(root / f"retrain-v{number}").fit(X[fr], y[fr])
             mh = det.margin(X[h])
@@ -237,7 +240,7 @@ def run_arms(
 
         v = current["incremental"]
         number = len(versions["incremental"])
-        det = _learn_more(v.det, X[idx], y[idx], k, s, root / f"incremental-v{number}")
+        det = _learn_more(v.det, X[idx], y[idx], q, s, root / f"incremental-v{number}")
         mh = det.margin(X[held])
         c = max_f1_cutoff(y[held], mh)
         learned = f"{POOL}, then {quarters[0]}..{q}" if k else f"{POOL}, then {q}"
@@ -260,12 +263,10 @@ def build(seed: int = 0, cores: int = 4) -> None:
     X, rows, feats = codefeatures.load()
     ids = [r["id"] for r in rows]
     y = np.array([r["label"] for r in rows], np.int8)
-    rng = np.random.default_rng(seed)
     train = np.flatnonzero([r["date"] < TRAIN_END for r in rows])
     test = np.flatnonzero([r["date"] >= TRAIN_END for r in rows])
-    held = _stratified(train, y, 0.1, rng)
-    fit = np.setdiff1d(train, held)
-    background = _stratified(fit, y, 100, rng)
+    hold_t, fit_t, bg_t, _ = pipeline.split(cfg, y[train], seed)  # the replay's set-up draws seed 0
+    held, fit, background = train[hold_t], train[fit_t], train[bg_t]
     quarter = np.array([r["quarter"] if r["date"] >= TRAIN_END else "" for r in rows])
     print(f"train {len(fit)} (+{len(held)} held out), test {len(test)}, features {len(feats)}, "
           f"{cores} cores", flush=True)  # fmt: skip
@@ -280,7 +281,7 @@ def build(seed: int = 0, cores: int = 4) -> None:
     for model in MODELS:
         t0 = time.time()
         res = run_arms(X, y, quarter, fit, held, background, lambda w, m=model: detector(m, cfg, w, cores), s,
-                       d / "models" / model, seed, log=lambda msg, m=model: print(f"  {m} {msg}", flush=True))  # fmt: skip
+                       d / "models" / model, cfg, log=lambda msg, m=model: print(f"  {m} {msg}", flush=True))  # fmt: skip
         for arm in ARMS:
             o = res["arms"][arm]
             for i in np.flatnonzero(~np.isnan(o["margin"])):

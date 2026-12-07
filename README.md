@@ -46,8 +46,8 @@ red, the rest of the package is not, and all three detectors call it benign.
 
 Each detector runs in the platform's three arms, with quarters in place of months. The frozen model is
 never updated. The retrain arm trains a new model from scratch on the last four quarters when F1 falls 15
-points below the current model's held-out F1, at most once every two quarters, approved at once (the build
-has no reviewer). The incremental arm learns each quarter's packages. Every quarter is scored, and
+points below the current model's held-out F1, at most once every two quarters, approved at once in the
+batch build (on the platform, by a person in n8n or after a timeout). The incremental arm learns each quarter's packages. Every quarter is scored, and
 explained, by the model version current at its start; its labels are learned only afterwards. The 1,000
 features are chosen once, on the packages before July 2023, and are the same for every arm and version.
 
@@ -60,32 +60,30 @@ chooses it again on the original held-out packages):
 | held-out training packages (2022Q4-2023Q2) | 139 / 273 | 97.8 | | | 98.2 | | | 96.7 | | |
 | 2023Q3 | 8 / 16 | 85.7 | 85.7 | 85.7 | 85.7 | 85.7 | 85.7 | 85.7 | 85.7 | 85.7 |
 | 2023Q4 | 6 / 12 | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 |
-| 2024Q1 | 25 / 51 | 81.0 | 83.7 | 82.6 | 77.3 | 83.7 | 77.3 | 83.7 | 83.7 | 83.7 |
-| 2024Q2 | 72 / 145 | 88.4 | 90.9 | 90.1 | 84.4 | 87.0 | 83.2 | 91.7 | 88.4 | 93.3 |
-| 2024Q3 | 108 / 215 | 77.8 | 83.0 | 83.8 | 69.7 | 71.8 | 81.4 | 85.4 | 86.5 | 90.9 |
-| 2024Q4 | 317 / 605 | 95.6 | 96.5 | 96.9 | 92.1 | 93.7 | 96.4 | 95.7 | 79.3 | 96.6 |
-| 2025Q1 | 66 / 134 | 48.3 | 58.1 | 65.3 | 77.5 | 76.9 | 76.8 | 57.4 | 77.1 | 75.4 |
-| 2025Q2 | 128 / 240 | 75.8 | 86.8 | 87.6 | 68.1 | 79.2 | 85.2 | 87.7 | 87.4 | 78.3 |
-| 2025Q3 | 48 / 100 | 84.3 | 76.9 | 89.9 | 76.4 | 75.8 | 84.3 | 90.9 | 88.4 | 92.1 |
-| 2025Q4 | 72 / 139 | 73.7 | 74.8 | 80.0 | 67.8 | 69.1 | 76.0 | 73.5 | 71.9 | 85.0 |
-| 2026Q1 | 117 / 217 | 40.8 | 50.3 | 62.9 | 45.8 | 46.1 | 69.1 | 47.8 | 74.5 | 67.0 |
-| 2026Q2 | 97 / 179 | 52.2 | 65.8 | 77.8 | 33.1 | 51.9 | 54.0 | 52.6 | 72.7 | 84.9 |
+| 2024Q1 | 25 / 51 | 81.0 | 80.0 | 87.5 | 77.3 | 80.0 | 77.3 | 83.7 | 82.6 | 83.7 |
+| 2024Q2 | 72 / 145 | 88.4 | 89.1 | 87.0 | 84.4 | 83.8 | 83.2 | 91.7 | 89.9 | 93.3 |
+| 2024Q3 | 108 / 215 | 77.8 | 77.6 | 86.4 | 69.7 | 74.6 | 81.4 | 85.4 | 81.3 | 90.9 |
+| 2024Q4 | 317 / 605 | 95.6 | 95.7 | 96.6 | 92.1 | 97.0 | 96.4 | 95.7 | 96.0 | 96.6 |
+| 2025Q1 | 66 / 134 | 48.3 | 73.9 | 74.3 | 77.5 | 78.3 | 76.8 | 57.4 | 74.8 | 75.4 |
+| 2025Q2 | 128 / 240 | 75.8 | 88.2 | 87.9 | 68.1 | 88.2 | 85.2 | 87.7 | 87.2 | 78.3 |
+| 2025Q3 | 48 / 100 | 84.3 | 76.9 | 85.7 | 76.4 | 73.7 | 84.3 | 90.9 | 88.4 | 92.1 |
+| 2025Q4 | 72 / 139 | 73.7 | 76.8 | 80.0 | 67.8 | 70.3 | 76.0 | 73.5 | 71.9 | 85.0 |
+| 2026Q1 | 117 / 217 | 40.8 | 70.5 | 72.0 | 45.8 | 52.8 | 69.1 | 47.8 | 47.4 | 67.0 |
+| 2026Q2 | 97 / 179 | 52.2 | 75.5 | 72.7 | 33.1 | 64.4 | 54.0 | 52.6 | 62.9 | 84.9 |
 
 The frozen detectors decay as new campaigns appear. The incremental arm has a higher F1 than its frozen
-model in 10 (FPTM), 7 (XGBoost) and 8 (LR) of the 12 quarters, and a lower one in 0, 2 and 1. Retraining
-helps less: higher in 9, 8 and 4 quarters, lower in 1, 2 and 5. After the first retrain, a retrained model
-learns only the last four quarters, 571 to 1,496 packages against 3,710 for the frozen model. The first retrain of every detector
-was set off by 2023Q4, whose 6 malicious packages none of them found. FPTM has a higher F1 than XGBoost in 8
-of the 12 quarters in each arm. Logistic regression in the incremental arm has the highest F1, or shares it,
-in 8 of the 12 quarters; in 2 of them all nine models tie. Most packages were found by one rule set
-(GuardDog), so these numbers describe this set, not PyPI malware in general (see the card's known biases).
+model in 9 (FPTM), 7 (XGBoost) and 8 (LR) of the 12 quarters, and a lower one in 1, 2 and 1. Retraining
+helps less: higher in 7, 8 and 3 quarters, lower in 3, 2 and 7. After the first retrain, a retrained model
+learns only the last four quarters, 571 to 1,496 packages against 3,710 for the frozen model. The first
+retrain of every detector was set off by 2023Q4, whose 6 malicious packages none of them found. FPTM has a
+higher F1 than XGBoost in 8 (frozen), 6 (retrain) and 9 (incremental) of the 12 quarters, XGBoost a higher
+one in 2, 2 and 1. Logistic regression in the incremental arm has the highest F1, or shares it, in 7 of the
+12 quarters; in 2 of them all nine models tie. Most packages were found by one rule set (GuardDog), so
+these numbers describe this set, not PyPI malware in general (see the card's known biases).
 
-The same quarters also run on the platform as a Dagster replay, every retrain approved after its 5-minute
-timeout. Its frozen F1 equals the table's in all 36 quarter-model cells, and so does the incremental F1 of
-XGBoost and logistic regression. Retraining and FPTM's incremental arm differ, because the two runs draw
-each retrain's held-out packages and FPTM's training order with different seeds. Retraining differs by up
-to 27.1 F1 points (logistic regression, 2026Q1: 74.5 in the table, 47.4 on the platform): a retrained
-model's cut-off depends on its 10% held-out packages.
+The same quarters run on the platform as a Dagster replay, each retrain approved after its 5-minute
+timeout. The replay and this table draw the same held-out packages, backgrounds and training orders, and
+their F1 agrees in all 108 quarter, detector and arm cells.
 
 ## What one month does
 

@@ -61,6 +61,21 @@ def test_retrain_follows_the_alert_window_and_gap(tmp_path):
         assert abs(v.n_fit - 0.9 * size) <= 1  # 10% of each class held out for the cut-off
 
 
+def test_retrain_draws_are_the_platforms(tmp_path):
+    from tmcyberops.platform import config, pipeline
+
+    res, _, y, quarter, fit, held = run(tmp_path)
+    pool = np.sort(np.concatenate([fit, held]))
+    for v in res["versions"]["retrain"][1:]:
+        k = v.learned_to
+        window = QUARTERS[max(0, k + 1 - SETTINGS.window) : k + 1]
+        rows = np.concatenate([np.flatnonzero(quarter == q) for q in window])
+        if k + 1 < SETTINGS.window:
+            rows = np.concatenate([pool, rows])
+        _, fit_w, bg_w, _ = pipeline.split(config.load("datadog"), y[rows], config.period_index(QUARTERS[k]))
+        assert v.n_fit == len(fit_w) and set(v.background) == set(rows[bg_w])  # the replay's draw
+
+
 def test_learning_arms_recover_after_the_shift(tmp_path):
     res, _, y, quarter, _, _ = run(tmp_path)
     last = quarter == QUARTERS[-1]
