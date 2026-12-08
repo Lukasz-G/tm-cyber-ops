@@ -7,25 +7,85 @@ A monitoring platform for malware detectors, built on two methods from
 - attribution drift that raises an alert only when it exceeds a noise floor, the distance expected
   between random samples of the same data.
 
-Android malware data (APIGraph, 2012-2018) is replayed month by month. Three detectors (a Tsetlin
-machine, XGBoost and logistic regression) score each month, are evaluated when the month's labels
-arrive, and learn in three ways side by side. A dashboard shows the replay as it runs; retraining waits
-for a human approval in n8n; language models write a short summary of each month.
-
-Python packages (Datadog's malicious PyPI packages against random PyPI packages) are replayed on the
-same platform quarter by quarter, and a second page draws each detector's attributions over the code.
+The platform replays a dataset period by period, as if its data arrived over time. Two datasets run on
+it. Android apps from APIGraph (2012-2018) are replayed month by month. Malicious PyPI packages from
+Datadog's dataset, against random PyPI packages of the same quarters (2022-2026), are replayed quarter
+by quarter. Three detectors (a Tsetlin machine, XGBoost and logistic regression) score each period, are
+evaluated when the period's labels arrive, and learn in three ways side by side. A dashboard shows each
+replay as it runs. A retrained model replaces the current one once a person approves it in n8n, or
+after a timeout. Language models can summarise each period, and three agent roles give verdicts on
+alerts, retrain candidates and platform failures. A second page draws each detector's attributions over
+the code of a package.
 
 **Status:** work in progress. The APIGraph and Datadog replays run end to end on one platform, each
-with its own replay clock, state and approvals. Four further datasets are planned.
-The methods and their evidence are in tm-cyber-lab; every result here is a scoped demonstration
-(dataset, period, size).
+with its own replay clock, state and approvals. Four further datasets are planned (see
+[Datasets](#datasets)). The methods and their evidence are in tm-cyber-lab; every result here is a
+scoped demonstration (dataset, period, size).
 
 ![The dashboard replaying APIGraph month by month](docs/media/dashboard.gif)
 
-The dashboard in playback mode over the full APIGraph replay, January 2013 to December 2018. It shows F1 per detector and version at the max-F1 cut-off chosen on held-out 2012 apps,
-the gain from updating, attribution drift against its noise floor, and the month report.
+The dashboard in playback mode over the full APIGraph replay, January 2013 to December 2018; the picker
+at the top switches to Datadog. It shows F1 per detector and version at the max-F1 cut-off chosen on
+held-out 2012 apps, the gain from updating, attribution drift against its noise floor and the events,
+then the report of December 2018 and the Agents tab.
 
-## Package screening: which lines made the call
+## One period of a replay
+
+```mermaid
+flowchart LR
+    data[("one period<br/>APIGraph: a month of apps<br/>Datadog: a quarter of packages")] --> scores
+    subgraph dagster["Dagster: one run per period"]
+        scores["scores<br/>3 detectors x 3 arms"] --> detection["detection<br/>precision, recall, F1"]
+        detection --> drift["drift<br/>top-100 attributions<br/>vs noise floor"]
+        drift --> alert["alert"]
+        alert --> learn["learn<br/>incremental and retrain arms"]
+        learn --> summary["summary<br/>template + LLM"]
+        summary --> agents["agents<br/>rules; an LLM for unknown failures"]
+    end
+    agents --> state[("DuckDB state<br/>per dataset")]
+    state --> dashboard["Streamlit dashboard"]
+    learn -- "retrain proposed<br/>+ the retrain panel's case" --> n8n["n8n approval form"]
+    n8n -- "approve / reject" --> decision["Dagster job: decision"]
+    decision --> state
+```
+
+| step | what it does |
+|---|---|
+| scores | applies pending approval decisions, then scores the period's rows with every detector and arm |
+| detection | the labels arrive: precision, recall and F1 at the default rule (margin > 0) and at the max-F1 cut-off chosen on held-out training rows |
+| drift | attributions of the period's explained rows; the set of the 100 features with the largest mean absolute attribution is compared with the same set on held-out training rows (Jaccard distance). On APIGraph the noise floor is the 95th percentile of that distance between 1,200 random draws of held-out rows |
+| alert | raised when the distance stays above its floor for two periods (APIGraph only), or when F1 at the held-out cut-off falls 15 points below its held-out value |
+| learn | the incremental arm learns the period; the retrain arm proposes a candidate while its alert is active, with the retrain panel's case |
+| summary | a template text per detector and arm, and a summary of the period from each configured language model; every number in a model's draft must occur in the facts it was given |
+| agents | alert triage and the ops check (the retrain panel runs in the learn step): rules decide, and a language model is asked only for failures that no known signature explains, or for comparison; every verdict is scored on the next period (see [Agents](#agents)) |
+
+The two datasets differ in these settings:
+
+| | APIGraph | Datadog |
+|---|---|---|
+| rows | Android apps, Drebin features | PyPI packages, token features of their Python files |
+| training pool | apps from 2012 | packages published before July 2023 |
+| replay | month by month, January 2013 to December 2018 | quarter by quarter, 2023Q3 to 2026Q2 |
+| retrain window | last 12 months | last 4 quarters |
+| retrain proposals | at least 6 months apart | at least 2 quarters apart |
+| explained rows per period | 500 apps (450 goodware, 50 malware) | every package, for the code view |
+| drift alert | distance from the training data above its noise floor two months running | none: quarters hold 18 to 922 packages, too uneven for one floor; the distance is shown |
+
+## Detectors and learning arms
+
+| | frozen | retrain | incremental |
+|---|---|---|---|
+| what happens after a period | nothing: the model trained on the training pool | on an alert, a candidate is trained on the labelled periods of the retrain window (with the training pool while fewer exist) and proposed; it replaces the model once approved in n8n, or after a 5-minute timeout | the model learns the period's labelled rows |
+| Tsetlin machine (FPTM) | | retrained from scratch | 5 more epochs from the saved automata |
+| XGBoost | | retrained from scratch | 100 more boosting rounds |
+| logistic regression | | retrained from scratch | refit with the L2 penalty centred on the previous weights |
+
+The three detectors are trained on the same splits, with the same threshold rule and the same
+noise-floor protocol, and all three are reported. Attributions are exact for the Tsetlin machine
+(closed form) and for logistic regression; XGBoost uses interventional TreeSHAP against a stated
+background of 100 training rows.
+
+## Package screening
 
 ![Package screening: attributions drawn over the code of a malicious and a benign package](docs/media/screening.gif)
 
@@ -44,12 +104,13 @@ The GIF shows aiopbotocore 0.1.0 (named like aiobotocore), whose install hook do
 it, then py-chromedriver-autoinstaller 1.0.0, a benign package that also calls PowerShell: that line is
 red, the rest of the package is not, and all three detectors call it benign.
 
-Each detector runs in the platform's three arms, with quarters in place of months. The frozen model is
-never updated. The retrain arm trains a new model from scratch on the last four quarters when F1 falls 15
-points below the current model's held-out F1, at most once every two quarters, approved at once in the
-batch build (on the platform, by a person in n8n or after a timeout). The incremental arm learns each quarter's packages. Every quarter is scored, and
-explained, by the model version current at its start; its labels are learned only afterwards. The 1,000
-features are chosen once, on the packages before July 2023, and are the same for every arm and version.
+The page shows the platform's three arms on the Datadog quarters. The frozen model is never updated. The
+retrain arm trains a new model from scratch on the last four quarters when F1 falls 15 points below the
+current model's held-out F1, at most once every two quarters. In the batch build behind the table below,
+every retrain is approved at once; on the platform a person approves it in n8n, or the timeout does. The
+incremental arm learns each quarter's packages. Every quarter is scored, and explained, by the model
+version current at its start; its labels are learned only afterwards. The 1,000 features are chosen
+once, on the packages before July 2023, and are the same for every arm and version.
 
 F1 of the malicious class per quarter of publication, at the max-F1 cut-off of the model version that
 scored the quarter, chosen on 10% of that version's training packages held out (the incremental arm
@@ -85,65 +146,22 @@ The same quarters run on the platform as a Dagster replay, each retrain approved
 timeout. The replay and this table draw the same held-out packages, backgrounds and training orders, and
 their F1 agrees in all 108 quarter, detector and arm cells.
 
-## What one month does
-
-```mermaid
-flowchart LR
-    data[("APIGraph month<br/>Drebin features")] --> scores
-    subgraph dagster["Dagster: one run per month"]
-        scores["scores<br/>3 detectors x 3 arms"] --> detection["detection<br/>precision, recall, F1"]
-        detection --> drift["drift<br/>top-100 attributions<br/>vs noise floor"]
-        drift --> alert["alert"]
-        alert --> learn["learn<br/>incremental and retrain arms"]
-        learn --> summary["summary<br/>template + LLM"]
-        summary --> agents["agents<br/>rules; an LLM for unknown failures"]
-    end
-    agents --> state[("DuckDB state")]
-    state --> dashboard["Streamlit dashboard"]
-    learn -- "retrain proposed<br/>+ the retrain panel's case" --> n8n["n8n approval form"]
-    n8n -- "approve / reject" --> decision["Dagster job: decision"]
-    decision --> state
-```
-
-| step | what it does |
-|---|---|
-| scores | applies pending approval decisions, then scores the month's rows with every detector and arm |
-| detection | the labels arrive: precision, recall and F1 at the default rule (margin > 0) and at the max-F1 cut-off chosen on held-out training rows |
-| drift | attributions of 500 rows of the month; the set of the 100 features with the largest mean absolute attribution is compared with the same set on held-out training rows (Jaccard distance). The noise floor is the 95th percentile of that distance between 1,200 random draws of held-out rows |
-| alert | raised when the distance stays above its floor for two months, or when F1 falls 15 points below its held-out value |
-| learn | the incremental arm learns the month; the retrain arm proposes a candidate while its alert is active |
-| summary | a template text per detector and arm, and a summary of the month from each configured language model; every number in a model's draft must occur in the facts it was given |
-| agents | alert triage, the retrain panel and an ops check: rules decide; a language model is asked, in one call with all of the month's cases, for failures no known signature explains, and on request for comparison; every verdict is scored on the next month (see [Agents](#agents)) |
-
-## Detectors and learning arms
-
-| | frozen | retrain | incremental |
-|---|---|---|---|
-| what happens after a month | nothing: the model trained on the 2012 pool | on an alert, a candidate is trained on the last 12 labelled months (with the 2012 pool while fewer exist) and proposed; it replaces the model once approved in n8n, or after a 5-minute timeout | the model learns the month's labelled rows |
-| Tsetlin machine (FPTM) | | retrained from scratch | 5 more epochs from the saved automata |
-| XGBoost | | retrained from scratch | 100 more boosting rounds |
-| logistic regression | | retrained from scratch | refit with the L2 penalty centred on the previous weights |
-
-The Tsetlin machine and XGBoost are trained on the same splits, with the same threshold rule and the
-same noise-floor protocol, and both are reported. Attributions are exact for the Tsetlin machine
-(closed form) and for logistic regression; XGBoost uses interventional TreeSHAP against a stated
-background of 100 training rows.
-
 ## Agents
 
-Three agents read the replay state and give verdicts; none of them can change it:
+Three agent roles read the replay state and give verdicts; none of them can change it:
 
 - alert triage escalates, watches or closes each new alert;
 - a retrain panel argues for and against each retrain candidate, and its case goes into the approval
   form;
 - an ops check diagnoses platform failures.
 
-Rules decide first and cost no tokens. A language model then receives all of a period's cases for a
-role in one call, at low reasoning effort. Its answer is checked by code before it is stored. Every
-verdict is scored on the next period. A triage verdict is right if an escalated alert is still below its
-line one period later, or a watched or closed one has cleared. A panel verdict is right if an approved
-candidate's F1 is at least that of the version it replaces, or a rejected one's is lower. Two rule
-baselines per role get the same cases and the same score. Details: [docs/platform.md](docs/platform.md#agents).
+Each role has two rule baselines (one for the ops check), which cost no tokens. A language model, where
+a role has one, receives all of a period's cases for that role in one call, at low reasoning effort.
+Its answer is checked by code before it is stored. Every verdict, from a rule or a model, is scored on
+the next period. A triage verdict is right if an escalated alert is still below its line one period
+later, or a watched or closed one has cleared. A panel verdict is right if an approved candidate's F1 is
+at least that of the version it replaces, or a rejected one's is lower. Details:
+[docs/platform.md](docs/platform.md#agents).
 
 ![The dashboard's Agents tab on Datadog, 2026Q1: each role's record next to its rule baselines, the quarter's verdicts, and what the models were given and answered](docs/media/agents.gif)
 
@@ -158,24 +176,57 @@ verdicts is in brackets.
 | alert triage | APIGraph | 29.1 (55) | 38.6 (57) | 68.4 (57), always escalate | 64.9 (57), by arm |
 | alert triage | Datadog | 53.6 (28) | 48.6 (37) | 48.6 (37), always escalate | 51.4 (37), by arm |
 
-On both replays the models were right less often than the rule that always acts, with one tie. On the
-28 Datadog alerts Sonnet triaged, always escalating is also right in 53.6%: Sonnet escalated 26 of
-them. Both models rejected most candidates. On
-APIGraph, 27 of 28 candidates scored at least as well as the version they would have replaced in the
-next month, and 11 of 14 on Datadog. In triage both models mostly answered "watch", while 68.4% of the
-APIGraph alerts persisted into the next month. The panel's facts listed the F1 of the version in use
-under the label "retrain", next to the candidate. We did not rerun these replays after seeing the
-results. Since then the facts label that series "in use" with its version; the change is to be tested
-on the next replay, not on these two. Triage and the panel now run on their first rule by default
-(always escalate; held-out F1, whose case goes into the approval form), and a model is asked only for
-comparison. Ops keeps Claude Haiku for failures that no known signature explains.
+In six of the eight comparisons a model was right less often than the rule that always acts. The other
+two, Datadog triage, are ties on the same cases. Haiku escalated all 37 alerts, as the rule does. On the
+28 alerts Sonnet triaged, always escalating is also right in 53.6%; Sonnet escalated 26 of them.
+
+Approving every candidate was right for 27 of 28 APIGraph candidates and 11 of 14 Datadog candidates:
+that many scored at least as well in the next period as the version they would have replaced. Haiku
+rejected 18 of 29 APIGraph candidates and 14 of 15 Datadog candidates; Sonnet rejected 12 of 27 and
+11 of 15. In APIGraph triage both models answered "watch" to most alerts (Sonnet 44 of 56, Haiku 33 of
+58), while 68.4% of the alerts persisted into the next month.
+
+The panel's facts listed the F1 of the version in use under the label "retrain", next to the candidate.
+We did not rerun these replays after seeing the results. The facts now label that series "in use" with
+its version; the change is to be tested on the next replay, not on these two.
+
+Since these results, triage and the panel run on their first rule by default: always escalate, and
+held-out F1, whose case goes into the approval form. A model is asked only for comparison. The ops
+check keeps Claude Haiku for failures that no known signature explains.
 
 The 76 Sonnet calls used 177,276 input and 71,394 output tokens ($1.45 at list price). The 74 Haiku
 calls used 126,877 input and 104,442 output tokens ($0.10). A model's verdicts are missing for a
 period when its answer failed the check twice: Sonnet's answers often ran over the 20-word limit or
 quoted numbers not in its facts.
 
-## Running it
+## Demonstrations
+
+Each demonstration has a run script whose header states the question, scope, arms and pass criterion,
+written before the run. Failures stay in the table. Full rows: [demos/INDEX.md](demos/INDEX.md).
+
+| demonstration | question | verdict |
+|---|---|---|
+| [apigraph-repro](demos/apigraph-repro/) | do the detectors reproduce tm-cyber-lab's per-year F1 on APIGraph, and do the attributions sum to the margin? | PASS under an amended XGBoost tolerance; FAIL under the original |
+| [apigraph-drift-floor](demos/apigraph-drift-floor/) | does month-to-month attribution drift of fixed models stay inside a same-month noise floor? | PASS |
+| [apigraph-drift-reference](demos/apigraph-drift-reference/) | is the drift alarm calibrated at a fixed class mix, and how far does each month move from the training year? | FAIL: the control alerts at the expected rate for 5 of 12 models only |
+
+## Datasets
+
+Features only, with one exception: for the Datadog packages the Python source is read in memory from
+the published encrypted archives, to compute token features and draw the attributions over the code; it
+is never unpacked, installed or run. Each dataset is fetched from its publisher by a download script and
+is never redistributed here. Each has a card in `datasets/<name>/DATASET_CARD.md`.
+
+| dataset | task | status |
+|---|---|---|
+| APIGraph (Drebin features, Chen et al. 2023) | Android malware detection, 2012-2018 | on the platform |
+| Datadog malicious software packages (PyPI), with a matched benign set | malicious package detection from source code, 2022-2026 | on the platform and the screening page |
+| BODMAS | Windows PE malware detection, 2019-2020 | next |
+| AnoShift (Kyoto-2006+) | network intrusion detection, 2006-2015 | planned |
+| PhreshPhish | phishing web pages | planned |
+| BETH | host process-event anomalies | planned |
+
+## Running the platform
 
 Requires [uv](https://docs.astral.sh/uv/), Julia 1.11, and Docker for n8n (optional).
 
@@ -205,42 +256,17 @@ uv run python -m tmcyberops.platform.screening build    # optional: the same arm
 
 The APIGraph features are fetched and prepared by
 `uv run python -m tmcyberops.datasets.apigraph download` and `... prepare` (see
-[the dataset card](datasets/apigraph/DATASET_CARD.md)). Language-model summaries are optional: list the models in
-`ops/platform.yaml` and put their keys in an untracked `.env`. The layer is provider-agnostic
-(LangGraph with LiteLLM). Details: [docs/platform.md](docs/platform.md).
-
-## Demonstrations
-
-Each demonstration has a run script whose header states the question, scope, arms and pass criterion,
-written before the run. Failures stay in the table. Full rows: [demos/INDEX.md](demos/INDEX.md).
-
-| demonstration | question | verdict |
-|---|---|---|
-| [apigraph-repro](demos/apigraph-repro/) | do the detectors reproduce tm-cyber-lab's per-year F1 on APIGraph, and do the attributions sum to the margin? | PASS under an amended XGBoost tolerance; FAIL under the original |
-| [apigraph-drift-floor](demos/apigraph-drift-floor/) | does month-to-month attribution drift of fixed models stay inside a same-month noise floor? | PASS |
-| [apigraph-drift-reference](demos/apigraph-drift-reference/) | is the drift alarm calibrated at a fixed class mix, and how far does each month move from the training year? | FAIL: the control alerts at the expected rate for 5 of 12 models only |
-
-## Datasets
-
-Features only, with one exception: for the Datadog packages the Python source is read in memory from
-the published encrypted archives, to compute token features and draw the attributions over the code; it
-is never unpacked, installed or run. Each dataset is fetched from its publisher by a download script and
-is never redistributed here. Each has a card in `datasets/<name>/DATASET_CARD.md`.
-
-| dataset | task | status |
-|---|---|---|
-| APIGraph (Drebin features, Chen et al. 2023) | Android malware detection, 2012-2018 | on the platform |
-| BODMAS | Windows PE malware detection, 2019-2020 | next |
-| AnoShift (Kyoto-2006+) | network intrusion detection, 2006-2015 | planned |
-| PhreshPhish | phishing web pages | planned |
-| BETH | host process-event anomalies | planned |
-| Datadog malicious software packages (PyPI), with a matched benign set | malicious package detection from source code, 2022-2026 | on the screening page |
+[the dataset card](datasets/apigraph/DATASET_CARD.md)). Language-model summaries are optional: list
+the models in `ops/platform.yaml` and put their keys in an untracked `.env`. The layer is provider-agnostic
+(LangGraph with LiteLLM). The agents run with every period; `uv run python -m tmcyberops.agents run
+--dataset <name>` runs them on a finished replay. Details: [docs/platform.md](docs/platform.md).
 
 ## Roadmap
 
 1. More datasets on the platform: BODMAS, then AnoShift; npm packages next to PyPI.
-2. More agent roles: questions about a period, drift and package explanations, model cards, label checks.
-3. A comparison of language models (Claude, Kimi, Qwen) on the same month summaries.
+2. More agent roles, each scored against a rule baseline: a cut-off advisor and questions about a
+   period next; drift and package explanations after BODMAS.
+3. A comparison of language models (Claude, Kimi, Qwen) on the same period summaries.
 4. The Tsetlin machine served to agents as an MCP tool.
 
 ## Implementation notes
