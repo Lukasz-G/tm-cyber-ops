@@ -17,26 +17,29 @@ import numpy as np
 from tmcyberops.platform import config
 
 
-class APIGraph:
-    """Drebin features of Android apps; the 2012 pool and one file per month (datasets/apigraph)."""
+class Drebin:
+    """Drebin features of Android apps: a training pool and one file per month (datasets/apigraph.py reads
+    both APIGraph, 2012 pool and 2013-2018, and AndroZoo, 2019 pool and 2020-2021)."""
+
+    def __init__(self, name: str):
+        self.name = name
+
+    def _source(self):
+        from importlib import import_module
+
+        return import_module(f"tmcyberops.datasets.{self.name}")
 
     def pool(self):
-        from tmcyberops.datasets import apigraph
-
-        return apigraph.load_train()
+        return self._source().load_train()
 
     def period(self, p: str):
-        from tmcyberops.datasets import apigraph
-
-        return apigraph.load(p)
+        return self._source().load(p)
 
     def ids(self, p: str) -> list[str] | None:
         return None
 
     def features(self) -> list[str]:
-        from tmcyberops.datasets import apigraph
-
-        return apigraph.features()
+        return self._source().features()
 
     def label(self, feature: str) -> tuple[str, str]:
         from tmcyberops.datasets.drebin_labels import label
@@ -90,8 +93,8 @@ def get(name: str | None = None):
 
 @cache
 def _get(name: str):
-    if name == "apigraph":
-        return APIGraph()
+    if name in ("apigraph", "androzoo"):
+        return Drebin(name)
     if name == "datadog":
         return Datadog(config.load(name)["train_end"])
     raise KeyError(f"no data adapter for {name!r}")

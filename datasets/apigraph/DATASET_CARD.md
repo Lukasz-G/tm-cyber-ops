@@ -24,7 +24,8 @@ from the authors' link and checks its SHA-256. Cite both papers when using it.
 
 The archive (`drebin_features.zip`, 314,350,441 bytes, SHA-256
 `827f36fc5affd58dd31b6393042d92cbe3bae012290a03b6fcccc6355266384d`) holds two datasets. Only
-`gen_apigraph_drebin` is extracted; the AndroZoo part is not used.
+`gen_apigraph_drebin` is extracted here; the AndroZoo part has its own card
+(datasets/androzoo/DATASET_CARD.md).
 
 - `2012-01to2012-12_selected.npz`: the training pool, all of 2012.
 - `YYYY-MM_selected.npz`: one test set per month, 2013-01 to 2018-12.

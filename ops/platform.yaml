@@ -97,6 +97,22 @@ datasets:
         Android apps from 2013 to 2018, one month at a time. Three detectors, each in three versions:
         frozen as trained on 2012, retrained when you approve, and one that learns every month.
 
+  androzoo:
+    replay: {first: "2020-01", last: "2021-12"}
+    # nobody answers the approval forms in this replay: candidates are approved by the timeout, and the
+    # clock waits for it before the next month; the length changes when, not what, the replay decides
+    retrain: {approval_timeout_minutes: 1}
+    text:
+      label: "AndroZoo · Android apps"
+      subject: "Android malware detection"
+      items: apps
+      period: month
+      pool: "2019 pool"
+      pool_short: "2019"
+      caption: >-
+        Android apps from AndroZoo, 2020 and 2021, one month at a time. Three detectors, each in three
+        versions: frozen as trained on 2019, retrained when you approve, and one that learns every month.
+
   datadog:
     replay: {first: 2023Q3, last: 2026Q2}
     train_end: "2023-07-01"       # the training pool: packages published before this date
