@@ -98,6 +98,19 @@ noise-floor protocol, and all three are reported. Attributions are exact for the
 (closed form) and for logistic regression; XGBoost uses interventional TreeSHAP against a stated
 background of 100 training rows.
 
+F1 on the dashboard, in the Datadog table below and in the F1 alerts is taken at the max-F1 cut-off
+chosen on held-out training rows. On two Android corpora (APIGraph and LAMDA), tm-cyber-lab found that
+this rule favours the Tsetlin machine: its cut-off carries over to later periods with a smaller loss of
+F1 than the cut-offs of gradient-boosted trees. With a cut-off that matches the predicted positive rate,
+the trees' gap to the best possible cut-off falls from 18.97 to 1.78 F1 (LightGBM on LAMDA), and they
+have the higher mean F1 on both corpora
+([calibration-check](https://github.com/Lukasz-G/tm-cyber-lab/tree/277531a21dd4eae4a585756935b53063f72d48b3/research/calibration-check),
+[threshold-bias](https://github.com/Lukasz-G/tm-cyber-lab/tree/277531a21dd4eae4a585756935b53063f72d48b3/research/threshold-bias)).
+In the [apigraph-drift-reference](demos/apigraph-drift-reference/) demonstration, the frozen models'
+mean monthly F1 in 2016 is 63.2 (FPTM) and 49.5 (XGBoost) at the held-out cut-off, and 58.8 and 62.5 at
+the default rule (margin > 0). The replays have not been scored with a rate-matched cut-off, so a higher
+F1 for FPTM than for XGBoost here does not show better detection.
+
 ## Package screening
 
 ![Package screening: attributions drawn over the code of a malicious and a benign package](docs/media/screening.gif)
@@ -151,7 +164,8 @@ helps less: higher in 7, 8 and 3 quarters, lower in 3, 2 and 7. After the first 
 learns only the last four quarters, 571 to 1,496 packages against 3,710 for the frozen model. The first
 retrain of every detector was set off by 2023Q4, whose 6 malicious packages none of them found. FPTM has a
 higher F1 than XGBoost in 8 (frozen), 6 (retrain) and 9 (incremental) of the 12 quarters, XGBoost a higher
-one in 2, 2 and 1. Logistic regression in the incremental arm has the highest F1, or shares it, in 7 of the
+one in 2, 2 and 1; these counts are taken at the held-out cut-off (see the caveat under
+[Detectors and learning arms](#detectors-and-learning-arms)). Logistic regression in the incremental arm has the highest F1, or shares it, in 7 of the
 12 quarters; in 2 of them all nine models tie. Most packages were found by one rule set (GuardDog), so
 these numbers describe this set, not PyPI malware in general (see the card's known biases).
 
