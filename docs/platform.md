@@ -149,6 +149,6 @@ tokens, cost) and the period's verdicts, with the facts and answers of its model
 `reaudit` checks stored rejected answers again with the current auditor, without a model call. A model
 that corrects itself and writes a second JSON object is taken at its last object.
 
-Results on the two finished replays (Claude Sonnet and Claude Haiku, low effort) are in the README.
-On both replays the rule that always acts (approve every candidate, escalate every alert) was right
+Results on the three finished replays (Claude Sonnet and Claude Haiku, low effort) are in the README.
+On all three replays the rule that always acts (approve every candidate, escalate every alert) was right
 at least as often as either model, so rules decide triage and the panel by default.

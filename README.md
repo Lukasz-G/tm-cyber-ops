@@ -1,5 +1,7 @@
 # tm-cyber-ops
 
+[![tests](https://github.com/Lukasz-G/tm-cyber-ops/actions/workflows/tests.yml/badge.svg)](https://github.com/Lukasz-G/tm-cyber-ops/actions/workflows/tests.yml)
+
 A monitoring platform for malware detectors, built on two methods from
 [tm-cyber-lab](https://github.com/Lukasz-G/tm-cyber-lab):
 
@@ -7,8 +9,9 @@ A monitoring platform for malware detectors, built on two methods from
 - attribution drift that raises an alert only when it exceeds a noise floor, the distance expected
   between random samples of the same data.
 
-The platform replays a dataset period by period, as if its data arrived over time. Two datasets run on
-it. Android apps from APIGraph (2012-2018) are replayed month by month. Malicious PyPI packages from
+The platform replays a dataset period by period, as if its data arrived over time. Three datasets run on
+it. Android apps from APIGraph (2012-2018) and from AndroZoo (2019-2021) are replayed month by month.
+Malicious PyPI packages from
 Datadog's dataset, against random PyPI packages of the same quarters (2022-2026), are replayed quarter
 by quarter. Three detectors (a Tsetlin machine, XGBoost and logistic regression) score each period, are
 evaluated when the period's labels arrive, and learn in three ways side by side. A dashboard shows each
@@ -17,8 +20,8 @@ after a timeout. Language models can summarise each period, and three agent role
 alerts, retrain candidates and platform failures. A second page draws each detector's attributions over
 the code of a package.
 
-**Status:** work in progress. The APIGraph and Datadog replays run end to end on one platform, each
-with its own replay clock, state and approvals. Four further datasets are planned (see
+**Status:** work in progress. The APIGraph, AndroZoo and Datadog replays run end to end on one
+platform, each with its own replay clock, state and approvals. Four further datasets are planned (see
 [Datasets](#datasets)). The methods and their evidence are in tm-cyber-lab; every result here is a
 scoped demonstration (dataset, period, size).
 
@@ -33,7 +36,7 @@ then the report of December 2018 and the Agents tab.
 
 ```mermaid
 flowchart LR
-    data[("one period<br/>APIGraph: a month of apps<br/>Datadog: a quarter of packages")] --> scores
+    data[("one period<br/>APIGraph, AndroZoo: a month of apps<br/>Datadog: a quarter of packages")] --> scores
     subgraph dagster["Dagster: one run per period"]
         scores["scores<br/>3 detectors x 3 arms"] --> detection["detection<br/>precision, recall, F1"]
         detection --> drift["drift<br/>top-100 attributions<br/>vs noise floor"]
@@ -53,29 +56,30 @@ flowchart LR
 |---|---|
 | scores | applies pending approval decisions, then scores the period's rows with every detector and arm |
 | detection | the labels arrive: precision, recall and F1 at the default rule (margin > 0) and at the max-F1 cut-off chosen on held-out training rows |
-| drift | attributions of the period's explained rows; the set of the 100 features with the largest mean absolute attribution is compared with the same set on held-out training rows (Jaccard distance). On APIGraph the noise floor is the 95th percentile of that distance between 1,200 random draws of held-out rows |
-| alert | raised when the distance stays above its floor for two periods (APIGraph only), or when F1 at the held-out cut-off falls 15 points below its held-out value |
+| drift | attributions of the period's explained rows; the set of the 100 features with the largest mean absolute attribution is compared with the same set on held-out training rows (Jaccard distance). On APIGraph and AndroZoo the noise floor is the 95th percentile of that distance between 1,200 random draws of held-out rows |
+| alert | raised when the distance stays above its floor for two periods (APIGraph and AndroZoo), or when F1 at the held-out cut-off falls 15 points below its held-out value |
 | learn | the incremental arm learns the period; the retrain arm proposes a candidate while its alert is active, with the retrain panel's case |
 | summary | a template text per detector and arm, and a summary of the period from each configured language model; every number in a model's draft must occur in the facts it was given |
 | agents | alert triage and the ops check (the retrain panel runs in the learn step): rules decide, and a language model is asked only for failures that no known signature explains, or for comparison; every verdict is scored on the next period (see [Agents](#agents)) |
 
-The two datasets differ in these settings:
+The three datasets differ in these settings:
 
-| | APIGraph | Datadog |
-|---|---|---|
-| rows | Android apps, Drebin features | PyPI packages, token features of their Python files |
-| training pool | apps from 2012 | packages published before July 2023 |
-| replay | month by month, January 2013 to December 2018 | quarter by quarter, 2023Q3 to 2026Q2 |
-| retrain window | last 12 months | last 4 quarters |
-| retrain proposals | at least 6 months apart | at least 2 quarters apart |
-| explained rows per period | 500 apps (450 goodware, 50 malware) | every package, for the code view |
-| drift alert | distance from the training data above its noise floor two months running | none: quarters hold 18 to 922 packages, too uneven for one floor; the distance is shown |
+| | APIGraph | AndroZoo | Datadog |
+|---|---|---|---|
+| rows | Android apps, Drebin features | Android apps, Drebin features | PyPI packages, token features of their Python files |
+| training pool | apps from 2012 | apps from 2019 | packages published before July 2023 |
+| replay | month by month, January 2013 to December 2018 | month by month, January 2020 to December 2021 | quarter by quarter, 2023Q3 to 2026Q2 |
+| retrain window | last 12 months | last 12 months | last 4 quarters |
+| retrain proposals | at least 6 months apart | at least 6 months apart | at least 2 quarters apart |
+| retrain approval | in n8n, or after a 5-minute timeout | after a 1-minute timeout; nobody answers the forms in this replay | in n8n, or after a 5-minute timeout |
+| explained rows per period | 500 apps (450 goodware, 50 malware) | 500 apps as for APIGraph; the four months with fewer apps (2021-02, 2021-06, 2021-11, 2021-12) are explained in full | every package, for the code view |
+| drift alert | distance from the training data above its noise floor two months running | as for APIGraph, except in those four months: their distance is shown without a floor comparison | none: quarters hold 18 to 922 packages, too uneven for one floor; the distance is shown |
 
 ## Detectors and learning arms
 
 | | frozen | retrain | incremental |
 |---|---|---|---|
-| what happens after a period | nothing: the model trained on the training pool | on an alert, a candidate is trained on the labelled periods of the retrain window (with the training pool while fewer exist) and proposed; it replaces the model once approved in n8n, or after a 5-minute timeout | the model learns the period's labelled rows |
+| what happens after a period | nothing: the model trained on the training pool | on an alert, a candidate is trained on the labelled periods of the retrain window (with the training pool while fewer exist) and proposed; it replaces the model once approved in n8n, or after a timeout | the model learns the period's labelled rows |
 | Tsetlin machine (FPTM) | | retrained from scratch | 5 more epochs from the saved automata |
 | XGBoost | | retrained from scratch | 100 more boosting rounds |
 | logistic regression | | retrained from scratch | refit with the L2 penalty centred on the previous weights |
@@ -165,20 +169,24 @@ at least that of the version it replaces, or a rejected one's is lower. Details:
 
 ![The dashboard's Agents tab on Datadog, 2026Q1: each role's record next to its rule baselines, the quarter's verdicts, and what the models were given and answered](docs/media/agents.gif)
 
-We ran both finished replays with Claude Sonnet and Claude Haiku. APIGraph covers 72 months and
-Datadog 12 quarters. The table gives the share of verdicts that were right; the number of scored
-verdicts is in brackets.
+We ran the three finished replays with Claude Sonnet and Claude Haiku: APIGraph (72 months), Datadog
+(12 quarters) and AndroZoo (24 months). AndroZoo ran after the change to the panel's facts described
+below. The table gives the share of verdicts that were right; the number of scored verdicts is in
+brackets.
 
 | role | replay | Sonnet | Haiku | rule: always act | rule: second baseline |
 |---|---|---|---|---|---|
 | retrain panel | APIGraph | 53.8 (26) | 42.9 (28) | 96.4 (28), always approve | 96.4 (28), held-out F1 |
 | retrain panel | Datadog | 21.4 (14) | 28.6 (14) | 78.6 (14), always approve | 78.6 (14), held-out F1 |
+| retrain panel | AndroZoo | 54.5 (11) | 16.7 (12) | 91.7 (12), always approve | 91.7 (12), held-out F1 |
 | alert triage | APIGraph | 29.1 (55) | 38.6 (57) | 68.4 (57), always escalate | 64.9 (57), by arm |
 | alert triage | Datadog | 53.6 (28) | 48.6 (37) | 48.6 (37), always escalate | 51.4 (37), by arm |
+| alert triage | AndroZoo | 35.6 (73) | 53.4 (73) | 63.0 (73), always escalate | 65.8 (73), by arm |
 
-In six of the eight comparisons a model was right less often than the rule that always acts. The other
-two, Datadog triage, are ties on the same cases. Haiku escalated all 37 alerts, as the rule does. On the
-28 alerts Sonnet triaged, always escalating is also right in 53.6%; Sonnet escalated 26 of them.
+On APIGraph and Datadog, in six of the eight comparisons a model was right less often than the rule
+that always acts. The other two, Datadog triage, are ties on the same cases. Haiku escalated all 37
+alerts, as the rule does. On the 28 alerts Sonnet triaged, always escalating is also right in 53.6%;
+Sonnet escalated 26 of them.
 
 Approving every candidate was right for 27 of 28 APIGraph candidates and 11 of 14 Datadog candidates:
 that many scored at least as well in the next period as the version they would have replaced. Haiku
@@ -187,17 +195,44 @@ rejected 18 of 29 APIGraph candidates and 14 of 15 Datadog candidates; Sonnet re
 58), while 68.4% of the alerts persisted into the next month.
 
 The panel's facts listed the F1 of the version in use under the label "retrain", next to the candidate.
-We did not rerun these replays after seeing the results. The facts now label that series "in use" with
-its version; the change is to be tested on the next replay, not on these two.
+After reading the models' wrong answers, we labelled that series "in use" with its version and asked
+both models once more on APIGraph and Datadog. On the same candidates, Sonnet was right 16 times out of
+40 (17 before the change) and Haiku 11 times out of 42 (16 before); always approving was right 74 times
+out of 82. Of the 52 wrong rejections after the change, 40 gave as their first reason that the
+candidate's held-out F1 was not above that of the version in use. Another 10 gave as their first reason
+that the candidate had no F1 on a replayed period, which no candidate can have before it is used. The
+table above shows the first run. The facts have not been changed since.
+
+Before the AndroZoo replay started, we wrote down five predictions:
+
+1. always approving is right at least as often as each model;
+2. on the panel, each model is right in fewer than half of the cases where it rejects;
+3. always escalating is right at least as often as each model;
+4. in both roles, each model is right in fewer than half of the cases where it disagrees with the rule
+   that always acts;
+5. in at least 60% of the wrong rejections, the first reason is one of the two above.
+
+All five held. The models disagreed with the rule that always acts 58 times and were right in 9 of
+them: on the panel 0 of 4 (Sonnet) and 0 of 9 (Haiku), in triage 5 of 30 and 4 of 15. In 12 of the 13
+wrong rejections the first reason was one of the two above.
+
+The two kinds of alert gave different results in AndroZoo triage. On the 42 F1 alerts, always escalating
+was right 17 times, Haiku 17 times and Sonnet 14 times. On the 31 drift alerts, always escalating was
+right 29 times, Haiku 22 times and Sonnet 12 times. The drift distance of every detector and arm was
+above its noise floor in 16 to 20 of the 20 months that have a floor comparison, so a drift alert
+almost always persisted into the next month. The drift cases measure that persistence; they do not show
+whether the drift mattered for detection (see
+[apigraph-drift-reference](demos/apigraph-drift-reference/) for the calibration of the alarm).
 
 Since these results, triage and the panel run on their first rule by default: always escalate, and
 held-out F1, whose case goes into the approval form. A model is asked only for comparison. The ops
 check keeps Claude Haiku for failures that no known signature explains.
 
-The 76 Sonnet calls used 177,276 input and 71,394 output tokens ($1.45 at list price). The 74 Haiku
-calls used 126,877 input and 104,442 output tokens ($0.10). A model's verdicts are missing for a
-period when its answer failed the check twice: Sonnet's answers often ran over the 20-word limit or
-quoted numbers not in its facts.
+In the first run on APIGraph and Datadog, the 76 Sonnet calls used 177,276 input and 71,394 output
+tokens ($1.45 at list price), and the 74 Haiku calls 126,877 and 104,442 ($0.10). On AndroZoo, the 28
+Sonnet calls used 72,727 input and 34,394 output tokens ($0.65), and the 29 Haiku calls 54,305 and
+52,520 ($0.05). A model's verdicts are missing for a period when its answer failed the check twice:
+Sonnet's answers often ran over the 20-word limit or quoted numbers not in its facts.
 
 ## Demonstrations
 
@@ -220,6 +255,7 @@ is never redistributed here. Each has a card in `datasets/<name>/DATASET_CARD.md
 | dataset | task | status |
 |---|---|---|
 | APIGraph (Drebin features, Chen et al. 2023) | Android malware detection, 2012-2018 | on the platform |
+| AndroZoo (Drebin features, Chen et al. 2023; same archive as APIGraph) | Android malware detection, 2019-2021 | on the platform |
 | Datadog malicious software packages (PyPI), with a matched benign set | malicious package detection from source code, 2022-2026 | on the platform and the screening page |
 | BODMAS | Windows PE malware detection, 2019-2020 | next |
 | AnoShift (Kyoto-2006+) | network intrusion detection, 2006-2015 | planned |
@@ -237,8 +273,9 @@ uv run tmco-up                    # Dagster, both pages and n8n; continues the s
 uv run tmco-up --reset datadog    # starts that dataset's replay anew
 ```
 
-The APIGraph replay clock starts switched on; switch on `datadog_replay_clock` in Dagster (Automation)
-for the packages. Package data (set `GITHUB_TOKEN` for a fast download of Datadog's samples):
+The APIGraph replay clock starts switched on; switch on `androzoo_replay_clock` or
+`datadog_replay_clock` in Dagster (Automation) for the other two. Package data (set `GITHUB_TOKEN` for
+a fast download of Datadog's samples):
 
 ```
 uv run python -m tmcyberops.datasets.datadog download   # malicious PyPI packages, pinned commit
@@ -249,14 +286,17 @@ uv run python -m tmcyberops.platform.screening build    # optional: the same arm
 
 | service | address |
 |---|---|
-| dashboard (picker: APIGraph, Datadog) | http://localhost:8501 |
+| dashboard (picker: APIGraph, AndroZoo, Datadog) | http://localhost:8501 |
 | package screening | http://localhost:8502 |
 | Dagster | http://localhost:3000 |
 | n8n | http://localhost:5678 |
 
 The APIGraph features are fetched and prepared by
 `uv run python -m tmcyberops.datasets.apigraph download` and `... prepare` (see
-[the dataset card](datasets/apigraph/DATASET_CARD.md)). Language-model summaries are optional: list
+[the dataset card](datasets/apigraph/DATASET_CARD.md)); the AndroZoo features by the same commands with
+`tmcyberops.datasets.androzoo`, which reuse the APIGraph archive
+([card](datasets/androzoo/DATASET_CARD.md)). The AndroZoo replay took about 14 hours on 4 cores, most of
+it for the XGBoost retrains on 16,978 features. Language-model summaries are optional: list
 the models in `ops/platform.yaml` and put their keys in an untracked `.env`. The layer is provider-agnostic
 (LangGraph with LiteLLM). The agents run with every period; `uv run python -m tmcyberops.agents run
 --dataset <name>` runs them on a finished replay. Details: [docs/platform.md](docs/platform.md).
@@ -273,7 +313,8 @@ the models in `ops/platform.yaml` and put their keys in an untracked `.env`. The
 
 The Tsetlin machine is `TMCore` from [tm-lab](https://github.com/Lukasz-G/tm-lab), pinned to a commit in
 `julia/Project.toml`. Python writes binarised feature matrices in the `.tmx` format
-([docs/matrix-format.md](docs/matrix-format.md)) and Julia reads them. Tests: `uv run pytest`.
+([docs/matrix-format.md](docs/matrix-format.md)) and Julia reads them. Tests: `uv run pytest`. GitHub
+Actions runs ruff and the tests, with Julia, on every push; no test needs a dataset download.
 
 ## Licence
 

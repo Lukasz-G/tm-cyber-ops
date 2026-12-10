@@ -43,9 +43,7 @@ def test_guard_passes_names(value):
 
 
 def test_guard_masks_addresses():
-    clean, flags = guard.screen(
-        {"f": "192.0.2.8 (contacts address)", "g": "http://evil.example/x (string)"}
-    )
+    clean, flags = guard.screen({"f": "192.0.2.8 (contacts address)", "g": "http://evil.example/x (string)"})
     assert clean == {"f": "an address (contacts address)", "g": "an address (string)"}
     assert len(flags) == 2
 

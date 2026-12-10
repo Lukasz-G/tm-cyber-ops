@@ -1,0 +1,46 @@
+name: tests
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: true
+
+      - uses: julia-actions/setup-julia@v3
+        with:
+          version: "1.11"
+
+      - uses: julia-actions/cache@v3
+
+      - name: Julia packages (TMCore pinned in julia/Project.toml)
+        run: julia --project=julia -e "using Pkg; Pkg.instantiate(); Pkg.precompile()"
+
+      - name: Python packages (uv.lock)
+        run: uv sync --locked
+
+      - name: Lint
+        run: |
+          uv run ruff check .
+          uv run ruff format --check .
+
+      # no test downloads a dataset; the Julia tests run because julia is on PATH
+      - name: Tests
+        run: uv run pytest -q -rs
