@@ -20,6 +20,15 @@ after a timeout. Language models can summarise each period, and three agent role
 alerts, retrain candidates and platform failures. A second page draws each detector's attributions over
 the code of a package.
 
+**Agents against a free rule.** In the three replays, Claude Sonnet and Claude Haiku were asked whether
+to escalate each alert and whether to approve each retrained model. Every answer was checked against
+what happened in the next period and compared with a rule that costs nothing: always escalate, always
+approve. The rule was right more often than the model in ten of the twelve comparisons, and as often in
+the other two. When a model disagreed with the rule, it was right in 26 of 131 cases on APIGraph and
+Datadog, and in 9 of 58 on AndroZoo, where we wrote down the expected outcome before the run. Retraining
+helped in most periods of these replays, so always approving was right for 79 to 96% of the candidates.
+Details, the wrong answers and the costs: [Agents](#agents).
+
 **Status:** work in progress. The APIGraph, AndroZoo and Datadog replays run end to end on one
 platform, each with its own replay clock, state and approvals. Four further datasets are planned (see
 [Datasets](#datasets)). The methods and their evidence are in tm-cyber-lab; every result here is a
@@ -186,7 +195,8 @@ brackets.
 On APIGraph and Datadog, in six of the eight comparisons a model was right less often than the rule
 that always acts. The other two, Datadog triage, are ties on the same cases. Haiku escalated all 37
 alerts, as the rule does. On the 28 alerts Sonnet triaged, always escalating is also right in 53.6%;
-Sonnet escalated 26 of them.
+Sonnet escalated 26 of them. Over both roles and both datasets, the models disagreed with the rule that
+always acts 131 times and were right in 26.
 
 Approving every candidate was right for 27 of 28 APIGraph candidates and 11 of 14 Datadog candidates:
 that many scored at least as well in the next period as the version they would have replaced. Haiku
