@@ -16,7 +16,7 @@ concurrency:
 jobs:
   tests:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
 
@@ -41,6 +41,7 @@ jobs:
           uv run ruff check .
           uv run ruff format --check .
 
-      # no test downloads a dataset; the Julia tests run because julia is on PATH
+      # no test downloads a dataset; the Julia tests run because julia is on PATH;
+      # a test still running after 5 minutes prints the stack of every thread
       - name: Tests
-        run: uv run pytest -q -rs
+        run: uv run pytest -v -rs --durations=10 -o faulthandler_timeout=300

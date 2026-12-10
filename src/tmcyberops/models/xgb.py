@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from concurrent.futures import ProcessPoolExecutor
 from itertools import repeat
+from multiprocessing import get_context
 
 import numpy as np
 import shap
@@ -77,6 +78,7 @@ class XGBoostDetector:
         if self.shap_jobs <= 1 or len(X) < 2 * self.shap_jobs:
             return _interventional_shap(self.clf, bg, X)
         chunks = np.array_split(X, self.shap_jobs)
-        with ProcessPoolExecutor(self.shap_jobs) as pool:
+        # spawn, not fork: a child forked after XGBoost has run its OpenMP threads can hang (Linux)
+        with ProcessPoolExecutor(self.shap_jobs, mp_context=get_context("spawn")) as pool:
             parts = list(pool.map(_interventional_shap, repeat(self.clf), repeat(bg), chunks))
         return np.vstack(parts)
