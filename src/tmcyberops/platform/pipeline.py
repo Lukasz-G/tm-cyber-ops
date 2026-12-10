@@ -372,16 +372,25 @@ def step_detection(cfg: dict, month: str) -> dict:
     return out
 
 
+def period_rows(s: dict, rng: np.random.Generator, y: np.ndarray) -> tuple[np.ndarray, bool]:
+    """The rows of a period to explain, and whether the period is short. A period with fewer rows of a
+    class than the stratified draw asks for is explained in full and marked short: its distance is
+    recorded without an alarm, since the floor holds for draws of explain_rows rows and a smaller set
+    gives a noisier top-k."""
+    y = np.asarray(y, bool)
+    if s["explain_rows"] == "all":
+        return np.arange(len(y)), False
+    n_clean, n_mal = s["explain_rows"] - s["explain_malware"], s["explain_malware"]
+    if int(y.sum()) < n_mal or int((~y).sum()) < n_clean:
+        return np.arange(len(y)), True
+    return pick(rng, np.arange(len(y)), y, n_clean, n_mal), False
+
+
 def step_drift(cfg: dict, month: str) -> dict:
     s, k = cfg["sample"], cfg["drift"]["top_k"]
     X, y = data.get().period(month)
     rng = np.random.default_rng(int(month.replace("-", "").replace("Q", "")))
-    if s["explain_rows"] == "all":
-        rows_idx = np.arange(len(y))
-    else:
-        rows_idx = pick(
-            rng, np.arange(len(y)), y, s["explain_rows"] - s["explain_malware"], s["explain_malware"]
-        )
+    rows_idx, short = period_rows(s, rng, y)
     names = data.get().features()
     md, pmd = month_dir(month), config.home() / "periods" / config.previous_period(month)
     if cfg.get("save_attributions"):  # the code view reads every row's attributions, by row id
@@ -399,7 +408,7 @@ def step_drift(cfg: dict, month: str) -> dict:
         ref = np.load(rec["dir"] / "reference.npz")
         d_ref = jaccard(top, ref["top"])
         p95 = rec["reference_floor_p95"]
-        p95 = None if p95 is None or np.isnan(p95) else float(p95)  # no floor: distance only, no alarm
+        p95 = None if short or p95 is None or np.isnan(p95) else float(p95)  # distance only, no alarm
         above = None if p95 is None else bool(d_ref > p95)
         base = dict(month=month, model=model, arm=arm, version=int(rec["version"]), k=k)
         drift_rows.append(base | dict(versus="reference", distance=d_ref, floor_p95=p95, above=above))
@@ -663,9 +672,14 @@ def template_summary(cfg: dict, month: str, model: str, arm: str) -> str:
     if len(ref):
         r = ref.iloc[0]
         if r["floor_p95"] is None or np.isnan(r["floor_p95"]):
+            why = (
+                f"this {text(cfg, 'period')} has fewer rows than the explained sample, so no floor comparison"
+                if cfg["alerts"]["reference_drift_periods"]
+                else "no noise floor for this dataset"
+            )
             parts.append(
                 f"Top-{int(r['k'])} attribution set vs the model's reference rows: distance {r['distance']:.3f} "
-                "(no noise floor for this dataset)."
+                f"({why})."
             )
         else:
             side = "above" if r["above"] else "within"

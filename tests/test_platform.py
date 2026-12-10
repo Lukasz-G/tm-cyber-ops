@@ -30,6 +30,24 @@ def test_months_and_previous():
     assert config.previous_month("2014-01") == "2013-12"
 
 
+def test_short_period_is_explained_in_full_without_a_floor():
+    import numpy as np
+
+    from tmcyberops.drift import pick
+    from tmcyberops.platform.pipeline import period_rows
+
+    s = {"explain_rows": 10, "explain_malware": 2}
+    y = np.array([True] * 3 + [False] * 9)  # 9 clean rows, the draw asks for 8
+    idx, short = period_rows(s, np.random.default_rng(1), y)
+    assert not short and len(idx) == 10 and y[idx].sum() == 2
+    # a full period makes the same draw as before the short-period rule
+    assert (idx == pick(np.random.default_rng(1), np.arange(len(y)), y, 8, 2)).all()
+    for y_short in (np.array([True] * 3 + [False] * 7), np.array([True] + [False] * 20)):
+        idx, short = period_rows(s, np.random.default_rng(1), y_short)
+        assert short and (idx == np.arange(len(y_short))).all()
+    assert period_rows({"explain_rows": "all"}, None, y)[1] is False
+
+
 def test_llm_draft_check():
     facts = "2014-03, XGBoost (frozen, v0): F1 66.0 at the held-out cut-off; distance 0.169, floor 0.113."
     assert llm.check("XGBoost F1 66.0 in 2014-03; distance 0.169 above 0.113.", facts, 4) is None
